@@ -10272,6 +10272,7 @@ tls_scan_client_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end)
             if (offset_end - offset < cookie_length + 2u) {
                 return false;
             }
+            offset += cookie_length;
         }
         uint16_t cipher_suites_length = tvb_get_ntohs(tvb, offset);
         offset += 2;
