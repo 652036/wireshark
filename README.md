@@ -19,6 +19,15 @@ The official home of Wireshark is https://www.wireshark.org.
 The latest distribution can be found in the subdirectory https://www.wireshark.org/download
 
 
+Rust protocol parsers on this branch
+------------------------------------
+
+Run `cmake --preset rust-tshark` and `cmake --build --preset rust-tshark`
+to build TShark with the optional Rust parsing library and its tests.
+Other builds can select `-DENABLE_RUST_DISSECTORS=ON`. The default
+configuration retains the C path. See the [build and validation guide](epan/rust/README.md)
+or [中文说明](epan/rust/README.zh-CN.md) for prerequisites, coverage and limitations.
+
 Installation
 ------------
 

@@ -40,6 +40,7 @@
 #include <wsutil/nstime.h>
 
 #include "packet-ip.h"
+#include "inet_options.h"
 #include "packet-ipv6.h"
 #include "packet-tcp.h"
 
@@ -8657,8 +8658,9 @@ tcp_dissect_options(tvbuff_t *tvb, int offset, unsigned length,
     bool              sack_perm_seen = false;
 
     while (length > 0) {
-        opt = tvb_get_uint8(tvb, offset);
-        if (eol_seen && opt != TCPOPT_EOL) {
+        const struct ws_inet_option header = inet_read_option(tvb, offset, length, eol_seen);
+        opt = header.kind;
+        if (header.status == WS_INET_NONZERO_PADDING) {
             proto_tree_add_expert_format(opt_tree, pinfo, &ei_tcp_non_zero_bytes_after_eol, tvb, offset, length,
                                          "Non-zero header padding");
             return;
@@ -8707,7 +8709,7 @@ tcp_dissect_options(tvbuff_t *tvb, int offset, unsigned length,
             }
 
             /* Option has a length. Is it in the packet? */
-            if (length == 0) {
+            if (header.status == WS_INET_NO_LENGTH) {
                 /* Bogus - packet must at least include option code byte and
                     length byte! */
                 proto_tree_add_expert_format(opt_tree, pinfo, &ei_tcp_opt_len_invalid, tvb, offset, 1,
@@ -8715,17 +8717,17 @@ tcp_dissect_options(tvbuff_t *tvb, int offset, unsigned length,
                 return;
             }
 
-            optlen = tvb_get_uint8(tvb, offset + 1);  /* total including type, len */
+            optlen = header.length;
             --length;    /* account for length byte */
 
-            if (optlen < 2) {
+            if (header.status == WS_INET_TOO_SHORT) {
                 /* Bogus - option length is too short to include option code and
                     option length. */
                 proto_tree_add_expert_format(opt_tree, pinfo, &ei_tcp_opt_len_invalid, tvb, offset, 2,
                                     "%s (with too-short option length = %u byte%s)",
                                     name, optlen, plurality(optlen, "", "s"));
                 return;
-            } else if (optlen - 2 > length) {
+            } else if (header.status == WS_INET_TOO_LONG) {
                 /* Bogus - option goes past the end of the header. */
                 proto_tree_add_expert_format(opt_tree, pinfo, &ei_tcp_opt_len_invalid, tvb, offset, length,
                                     "%s (option length = %u byte%s says option goes past end of options)",

@@ -10,6 +10,25 @@
       "cacheVariables": {
         "ENABLE_CCACHE": "ON"
       }
+    },
+    {
+      "name": "rust-tshark",
+      "displayName": "TShark with Rust dissectors",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-rust",
+      "cacheVariables": {
+        "BUILD_wireshark": "OFF",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "ENABLE_RUST_DISSECTORS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "rust-tshark",
+      "configurePreset": "rust-tshark",
+      "targets": ["all", "test-programs", "rust_dissector_tests"]
     }
   ]
 }

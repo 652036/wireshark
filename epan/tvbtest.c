@@ -645,6 +645,19 @@ static varint_test_s varint[] = {
 	{10, (const uint8_t *)"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01", ENC_VARINT_PROTOBUF, FT_VARINT_MAX_LEN, 0, UINT64_C(1)<<63, 10},
 	{10, (const uint8_t *)"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", ENC_VARINT_PROTOBUF, FT_VARINT_MAX_LEN, 0, 0xffffffffffffffff, 10},
 	{10, (const uint8_t *)"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02", ENC_VARINT_PROTOBUF, FT_VARINT_MAX_LEN, 0, 0, 10}, // overflow
+	// ENC_VARINT_ZIGZAG
+	{1, (const uint8_t *)"\x01", ENC_VARINT_ZIGZAG, 1, 0, UINT64_MAX, 1},
+	{1, (const uint8_t *)"\x02", ENC_VARINT_ZIGZAG, 1, 0, 1, 1},
+	{2, (const uint8_t *)"\x81\x01", ENC_VARINT_ZIGZAG, 2, 0, (uint64_t)-65, 2},
+	{2, (const uint8_t *)"\x81\x01", ENC_VARINT_ZIGZAG, 1, 0, 1, 0}, // caller limit
+	{1, (const uint8_t *)"\x81", ENC_VARINT_ZIGZAG, 2, ReportedBoundsError, 1, 0},
+	// ENC_VARINT_QUIC
+	{0, (const uint8_t *)"", ENC_VARINT_QUIC, 0, ReportedBoundsError, 0, 0},
+	{1, (const uint8_t *)"\x3f", ENC_VARINT_QUIC, 0, 0, 63, 1},
+	{2, (const uint8_t *)"\x7b\xbd", ENC_VARINT_QUIC, 1, 0, 15293, 2}, // QUIC ignores maxlen
+	{4, (const uint8_t *)"\x9d\x7f\x3e\x7d", ENC_VARINT_QUIC, 8, 0, 494878333, 4},
+	{8, (const uint8_t *)"\xff\xff\xff\xff\xff\xff\xff\xff", ENC_VARINT_QUIC, 8, 0, UINT64_MAX >> 2, 8},
+	{2, (const uint8_t *)"\xc0\x01", ENC_VARINT_QUIC, 8, ReportedBoundsError, 0xc0, 0},
 	// ENC_VARINT_SDNV
 	{0, (const uint8_t *)"", ENC_VARINT_SDNV, FT_VARINT_MAX_LEN, ReportedBoundsError, 0, 0},
 	{1, (const uint8_t *)"\x00", ENC_VARINT_SDNV, FT_VARINT_MAX_LEN, 0, 0, 1},
@@ -665,7 +678,7 @@ varint_tests(void)
 {
 	tvbuff_t	*tvb_parent, *tvb;
 	volatile unsigned long got_ex;
-	uint64_t got_val;
+	static uint64_t got_val; /* Retain a partially decoded value across longjmp. */
 	volatile unsigned got_len;
 
 	tvb_parent = tvb_new_real_data((const uint8_t*)"", 0, 0);
@@ -703,6 +716,16 @@ varint_tests(void)
 			continue;
 		}
 		printf("Passed varint #%zu\n", ix);
+	}
+
+	/* A two-octet value beginning at a nonzero offset in a composite tvbuff. */
+	tvbuff_t *composite = tvb_new_composite();
+	tvb_composite_append(composite, tvb_new_child_real_data(tvb_parent, (const uint8_t *)"\x00\xac", 2, 2));
+	tvb_composite_append(composite, tvb_new_child_real_data(tvb_parent, (const uint8_t *)"\x02", 1, 1));
+	tvb_composite_finalize(composite);
+	if (tvb_get_varint(composite, 1, FT_VARINT_MAX_LEN, &got_val, ENC_VARINT_PROTOBUF) != 2 || got_val != 300) {
+		printf("Failed composite varint\n");
+		failed = true;
 	}
 
 	tvb_free_chain(tvb_parent);  /* should free all tvb's and associated data */

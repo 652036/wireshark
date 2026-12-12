@@ -350,6 +350,10 @@ target_include_directories(epan
 		${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+if(ENABLE_RUST_DISSECTORS)
+	add_subdirectory(rust)
+endif()
+
 add_dependencies(epan lemon generate_ps_c)
 
 install(TARGETS epan

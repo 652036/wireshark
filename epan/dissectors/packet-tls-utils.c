@@ -47,6 +47,9 @@
 #include "packet-tls.h"
 #include "packet-dtls.h"
 #include "packet-quic.h"
+#ifdef HAVE_RUST_DISSECTORS
+#include <epan/rust/tls.h>
+#endif
 #if defined(HAVE_LIBGNUTLS)
 #include <gnutls/abstract.h>
 #include <gnutls/x509.h>
@@ -7031,6 +7034,7 @@ ssl_add_vector(ssl_common_dissect_t *hf, tvbuff_t *tvb, packet_info *pinfo, prot
 {
     unsigned    veclen_size;
     uint32_t    veclen_value;
+    uint32_t    usable;
     proto_item *pi;
 
     DISSECTOR_ASSERT_CMPUINT(min_value, <=, max_value);
@@ -7042,6 +7046,13 @@ ssl_add_vector(ssl_common_dissect_t *hf, tvbuff_t *tvb, packet_info *pinfo, prot
         return false;   /* Cannot read length. */
     }
 
+#ifdef HAVE_RUST_DISSECTORS
+    const unsigned available = MIN(4U, MIN(offset_end - offset, tvb_captured_length_remaining(tvb, offset)));
+    const uint8_t *prefix = available ? tvb_get_ptr(tvb, offset, available) : NULL;
+    const struct ws_tls_vector vector = ws_tls_read_vector(prefix, available, offset_end - offset, max_value);
+    veclen_size = vector.width;
+    const bool no_room = vector.header == WS_TLS_VECTOR_NO_ROOM;
+#else
     if (max_value > 0xffffff) {
         veclen_size = 4;
     } else if (max_value > 0xffff) {
@@ -7051,8 +7062,10 @@ ssl_add_vector(ssl_common_dissect_t *hf, tvbuff_t *tvb, packet_info *pinfo, prot
     } else {
         veclen_size = 1;
     }
+    const bool no_room = offset_end - offset < veclen_size;
+#endif
 
-    if (offset_end - offset < veclen_size) {
+    if (no_room) {
         proto_tree_add_expert_format(tree, pinfo, &hf->ei.malformed_buffer_too_small,
                                      tvb, offset, offset_end - offset,
                                      "No more room for vector of length %u",
@@ -7061,8 +7074,17 @@ ssl_add_vector(ssl_common_dissect_t *hf, tvbuff_t *tvb, packet_info *pinfo, prot
         return false;   /* Cannot read length. */
     }
 
+#ifdef HAVE_RUST_DISSECTORS
+    if (vector.header == WS_TLS_VECTOR_TRUNCATED) {
+        tvb_ensure_bytes_exist(tvb, offset, veclen_size);
+    }
+    veclen_value = vector.declared;
+    usable = vector.usable;
+    pi = proto_tree_add_uint(tree, hf_length, tvb, offset, veclen_size, veclen_value);
+#else
     pi = proto_tree_add_item_ret_uint(tree, hf_length, tvb, offset, veclen_size, ENC_BIG_ENDIAN, &veclen_value);
-    offset += veclen_size;
+    usable = MIN(veclen_value, offset_end - offset - veclen_size);
+#endif
 
     if (veclen_value < min_value) {
         expert_add_info_format(pinfo, pi, &hf->ei.malformed_vector_length,
@@ -7074,15 +7096,14 @@ ssl_add_vector(ssl_common_dissect_t *hf, tvbuff_t *tvb, packet_info *pinfo, prot
                                veclen_value, max_value);
     }
 
-    if (offset_end - offset < veclen_value) {
+    *ret_length = usable;
+    if (usable < veclen_value) {
         expert_add_info_format(pinfo, pi, &hf->ei.malformed_buffer_too_small,
                                "Vector length %u is too large, truncating it to %u",
-                               veclen_value, offset_end - offset);
-        *ret_length = offset_end - offset;
+                               veclen_value, usable);
         return false;   /* Length is truncated to avoid overflow. */
     }
 
-    *ret_length = veclen_value;
     return true;        /* Length is OK. */
 }
 
@@ -10175,6 +10196,24 @@ ssl_is_authoritative_version_message(uint8_t content_type, uint8_t handshake_typ
             ssl_is_valid_content_type(content_type));
 }
 
+#ifdef HAVE_RUST_DISSECTORS
+static struct ws_tls_hello
+tls_rust_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end, bool client)
+{
+    /* ClientHello bounds a scan even if the record is much larger. Allow
+     * the version, random, three 8-bit and two 16-bit prefixed vectors.
+     * ServerHello is shorter. Never flatten bytes past this handshake. */
+    const uint32_t max_hello = 2U + 32U + 3U * (1U + UINT8_MAX) + 2U * (2U + UINT16_MAX);
+    const uint32_t remaining = offset_end > offset ? offset_end - offset : 0;
+    const uint32_t available = MIN(remaining, MIN(max_hello, tvb_captured_length_remaining(tvb, offset)));
+    if (available < 2) {
+        tvb_ensure_bytes_exist(tvb, offset, 2);
+        THROW(ReportedBoundsError);
+    }
+    return ws_tls_scan_hello(tvb_get_ptr(tvb, offset, available), available, client);
+}
+#endif
+
 /**
  * Scan a Server Hello handshake message for the negotiated version. For TLS 1.3
  * draft 22 and newer, it also checks whether it is a HelloRetryRequest.
@@ -10184,6 +10223,14 @@ bool
 tls_scan_server_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end,
                       uint16_t *server_version, bool *is_hrr)
 {
+#ifdef HAVE_RUST_DISSECTORS
+    const struct ws_tls_hello hello = tls_rust_hello(tvb, offset, offset_end, false);
+    *server_version = hello.version;
+    if (is_hrr) {
+        *is_hrr = hello.retry != 0;
+    }
+    return hello.supported != 0;
+#else
     /* SHA256("HelloRetryRequest") */
     static const uint8_t tls13_hrr_random_magic[] = {
         0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -10235,6 +10282,7 @@ tls_scan_server_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end,
         }
     }
     return false;
+#endif
 }
 
 /**
@@ -10244,6 +10292,9 @@ tls_scan_server_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end,
 static bool
 tls_scan_client_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end)
 {
+#ifdef HAVE_RUST_DISSECTORS
+    return tls_rust_hello(tvb, offset, offset_end, true).supported != 0;
+#else
     uint8_t session_id_length;
 
     uint16_t client_version = tvb_get_ntohs(tvb, offset);
@@ -10300,6 +10351,7 @@ tls_scan_client_hello(tvbuff_t *tvb, uint32_t offset, uint32_t offset_end)
         }
     }
     return false;
+#endif
 }
 void
 ssl_try_set_version(SslSession *session, SslDecryptSession *ssl,

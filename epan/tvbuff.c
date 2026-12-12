@@ -45,6 +45,10 @@
 #include "proto.h"	/* XXX - only used for DISSECTOR_ASSERT, probably a new header file? */
 #include "exceptions.h"
 
+#ifdef HAVE_RUST_DISSECTORS
+#include "rust/varint.h"
+#endif
+
 #include <time.h>
 
 static uint64_t
@@ -5572,6 +5576,48 @@ tvb_get_varint(tvbuff_t *tvb, unsigned offset, unsigned maxlen, uint64_t *value,
 {
 	*value = 0;
 
+#ifdef HAVE_RUST_DISSECTORS
+	G_STATIC_ASSERT(FT_VARINT_MAX_LEN == 10);
+	G_STATIC_ASSERT(ENC_VARINT_PROTOBUF == WS_VARINT_PROTOBUF);
+	G_STATIC_ASSERT(ENC_VARINT_ZIGZAG == WS_VARINT_ZIGZAG);
+	G_STATIC_ASSERT(ENC_VARINT_SDNV == WS_VARINT_SDNV);
+	G_STATIC_ASSERT(ENC_VARINT_QUIC == WS_VARINT_QUIC);
+
+	unsigned format = encoding & ENC_VARINT_MASK;
+	unsigned limit;
+	switch (format) {
+	case ENC_VARINT_PROTOBUF:
+	case ENC_VARINT_ZIGZAG:
+	case ENC_VARINT_SDNV:
+		limit = MIN(maxlen, FT_VARINT_MAX_LEN);
+		if (limit == 0)
+			return 0;
+		break;
+	case ENC_VARINT_QUIC:
+		/* The two leading bits supply the length, independently of maxlen. */
+		limit = 8;
+		break;
+	default:
+		DISSECTOR_ASSERT_NOT_REACHED();
+		return 0;
+	}
+
+	unsigned captured = tvb_captured_length_remaining(tvb, offset);
+	unsigned size = MIN(limit, captured);
+	const uint8_t *data = NULL;
+	uint8_t scratch[FT_VARINT_MAX_LEN];
+	if (size != 0) {
+		/* Avoid materializing an entire composite tvbuff for a short read. */
+		data = tvb->real_data ? tvb->real_data + offset : tvb_memcpy(tvb, scratch, offset, size);
+	}
+	struct ws_varint_result decoded = ws_varint_decode(data, (uint8_t)size, (uint8_t)limit, (uint8_t)format);
+	*value = decoded.value;
+	if (decoded.missing_length != 0) {
+		/* Preserve the original bounds exception for this specific read. */
+		(void)fast_ensure_contiguous(tvb, offset + decoded.missing_offset, decoded.missing_length);
+	}
+	return decoded.consumed;
+#else
 	switch (encoding & ENC_VARINT_MASK) {
 	case ENC_VARINT_PROTOBUF:
 	{
@@ -5663,6 +5709,7 @@ tvb_get_varint(tvbuff_t *tvb, unsigned offset, unsigned maxlen, uint64_t *value,
 	// return a nonzero value instead since we might be incrementing an offset
 	// inside a loop.
 	return 0;
+#endif
 }
 
 /*

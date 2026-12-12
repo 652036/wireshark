@@ -151,6 +151,8 @@
 #include <wsutil/array.h>
 #include <wsutil/ws_padding_to.h>
 
+#include "epan/rust/dhcp.h"
+
 void proto_register_dhcp(void);
 void proto_reg_handoff_dhcp(void);
 
@@ -2041,17 +2043,104 @@ dissect_dhcpopt_basic_type(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, 
 						      0, tvb_reported_length(tvb), opt->phf, &default_hfs);
 }
 
+#ifdef HAVE_RUST_DISSECTORS
+static uint8_t
+dhcp_read_option(tvbuff_t *tvb, unsigned offset, unsigned end, uint8_t format,
+		 struct ws_dhcp_option *option)
+{
+	unsigned remaining = offset < end ? end - offset : 0;
+	unsigned length = MIN(remaining, tvb_captured_length_remaining(tvb, offset));
+	/* Rust borrows this checked range for the duration of the call. */
+	const uint8_t *option_bytes = length ? tvb_get_ptr(tvb, offset, length) : NULL;
+	return ws_dhcp_next_option(option_bytes, length, format, option);
+}
+#endif
+
+static uint8_t
+dhcp_read_suboption(tvbuff_t *tvb, unsigned offset, unsigned end, uint8_t format,
+		    struct ws_dhcp_option *option)
+{
+#ifdef HAVE_RUST_DISSECTORS
+	uint8_t status = dhcp_read_option(tvb, offset, end, format, option);
+
+	/* Keep capture truncation distinct from a malformed suboption. */
+	if (status == WS_DHCP_OPTION_EMPTY && offset < end)
+		tvb_ensure_bytes_exist(tvb, offset, 1);
+	if (status == WS_DHCP_OPTION_MISSING_LENGTH && end - offset > 1)
+		tvb_ensure_bytes_exist(tvb, offset + 1, 1);
+	if (status == WS_DHCP_OPTION_MISSING_VALUE && option->span <= end - offset)
+		tvb_ensure_bytes_exist(tvb, offset, option->span);
+	return status;
+#else
+	if (offset >= end)
+		return WS_DHCP_OPTION_EMPTY;
+	option->code = tvb_get_uint8(tvb, offset);
+	option->span = 1;
+	option->length = 0;
+	if (format == WS_DHCP_ENCAPSULATED_OPTIONS) {
+		if (option->code == 0)
+			return WS_DHCP_OPTION_PADDING;
+		if (option->code == 255)
+			return WS_DHCP_OPTION_END;
+	}
+	if (end - offset == 1)
+		return WS_DHCP_OPTION_MISSING_LENGTH;
+	option->length = tvb_get_uint8(tvb, offset + 1);
+	option->span = option->length + 2;
+	return option->span <= end - offset ? WS_DHCP_OPTION_VALUE : WS_DHCP_OPTION_MISSING_VALUE;
+#endif
+}
+
+#ifdef HAVE_RUST_DISSECTORS
+static bool
+dhcp_scan_options(tvbuff_t *tvb, packet_info *pinfo, unsigned start, unsigned end,
+		  const char **dhcp_type, const uint8_t **vendor_class_id,
+		  uint8_t *overload, wmem_map_t *rfc3396_map)
+{
+	struct ws_dhcp_option_scan scan;
+	unsigned length = MIN(end, tvb_captured_length(tvb));
+	const uint8_t *packet_bytes = length ? tvb_get_ptr(tvb, 0, length) : NULL;
+
+	if (!ws_dhcp_scan_options(packet_bytes, length, start, &scan))
+		return false;
+
+	*overload = scan.overload;
+	if (scan.has_message_type) {
+		*dhcp_type = val_to_str(pinfo->pool, scan.message_type, opt53_text,
+					"Unknown Message Type (0x%02x)");
+	}
+	if (scan.vendor_class_offset != 0) {
+		*vendor_class_id = tvb_get_string_enc(pinfo->pool, tvb,
+					scan.vendor_class_offset, scan.vendor_class_length, ENC_ASCII);
+	}
+	for (unsigned code = 1; code < 255; code++) {
+		if (scan.counts[code] != 0) {
+			struct rfc3396_for_option_t *blocks = wmem_new0(pinfo->pool, struct rfc3396_for_option_t);
+			blocks->total_number_of_block = scan.counts[code];
+			wmem_map_insert(rfc3396_map, GUINT_TO_POINTER(code), blocks);
+		}
+	}
+	return true;
+}
+#endif
+
 /* Returns the number of bytes consumed by this option. */
-static int
-dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
-	     int eoff, bool first_pass, bool *at_end, const char **dhcp_type_p,
+static unsigned
+dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, unsigned voff,
+	     unsigned eoff, bool first_pass, bool *at_end, const char **dhcp_type_p,
 	     const uint8_t **vendor_class_id_p, uint8_t *overload_p,
 	     wmem_map_t *rfc3396_map)
 {
 	const struct opt_info *opt;
+#ifdef HAVE_RUST_DISSECTORS
+	struct ws_dhcp_option parsed;
+	uint8_t status = dhcp_read_option(tvb, voff, eoff, WS_DHCP_OPTIONS, &parsed);
+	uint8_t code;
+#else
 	unsigned char		 code = tvb_get_uint8(tvb, voff);
-	int		 optlen;
-	int		 i, consumed;
+#endif
+	unsigned	 optlen;
+	unsigned	 i, consumed;
 	proto_tree	*v_tree;
 	proto_item	*vti, *ti_value;
 	tvbuff_t *option_tvb;
@@ -2059,10 +2148,23 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 
 	/* Note overload_p is NULL inside the overloaded areas; it makes no
 	 * sense to set it again. */
+#ifdef HAVE_RUST_DISSECTORS
+	if (status == WS_DHCP_OPTION_INVALID_ARGUMENT)
+		return 0;
+	if (status == WS_DHCP_OPTION_EMPTY) {
+		tvb_ensure_bytes_exist(tvb, voff, 1);
+		return 0;
+	}
+	code = parsed.code;
+#endif
+
 	/* Options whose length isn't "optlen + 2". */
 	switch (code) {
 
 	case 0:		/* Padding */
+#ifdef HAVE_RUST_DISSECTORS
+		i = parsed.span;
+#else
 		/* check how much padding we have */
 		for (i = voff + 1; i < eoff; i++ ) {
 			if (tvb_get_uint8(tvb, i) != 0) {
@@ -2070,6 +2172,7 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 			}
 		}
 		i = i - voff;
+#endif
 		if (!first_pass) {
 			if (bp_tree != NULL) {
 				vti = proto_tree_add_uint_format_value(bp_tree, hf_dhcp_option_type,
@@ -2098,6 +2201,22 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 		return consumed;
 	}
 
+	if (overload_p == NULL && eoff - voff == 1) {
+		if (!first_pass) {
+			proto_tree_add_expert_format(bp_tree, pinfo, &ei_dhcp_option_parse_err,
+					tvb, voff, 1, "Option %u is missing a length byte", code);
+		}
+		return 1;
+	}
+
+#ifdef HAVE_RUST_DISSECTORS
+	if (status == WS_DHCP_OPTION_MISSING_LENGTH) {
+		tvb_ensure_bytes_exist(tvb, voff + 1, 1);
+		return 0;
+	}
+	optlen = parsed.length;
+	consumed = parsed.span;
+#else
 	/*
 	 * Get the length of the option, and the number of bytes it
 	 * consumes (the length doesn't include the option code or
@@ -2122,6 +2241,15 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 	}
 	optlen = tvb_get_uint8(tvb, voff+1);
 	consumed = optlen + 2;
+#endif
+
+	if (overload_p == NULL && consumed > eoff - voff) {
+		if (!first_pass) {
+			proto_tree_add_expert_format(bp_tree, pinfo, &ei_dhcp_option_parse_err,
+					tvb, voff, eoff - voff, "Option %u extends past the overloaded field", code);
+		}
+		return eoff - voff;
+	}
 
 	struct rfc3396_for_option_t *rfc3396_data = wmem_map_lookup(rfc3396_map, GUINT_TO_POINTER(code));
 	if (rfc3396_data == NULL) {
@@ -2129,6 +2257,7 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 		wmem_map_insert(rfc3396_map, GUINT_TO_POINTER(code), rfc3396_data);
 	}
 
+#ifndef HAVE_RUST_DISSECTORS
 	/*
 	 * In the first pass, we don't put anything into the protocol
 	 * tree; we just check for some options we have to look at
@@ -2151,16 +2280,16 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 			switch (code) {
 
 			case 52:
-				if (overload_p != NULL) {
+				if (overload_p != NULL && optlen != 0) {
 					*overload_p = tvb_get_uint8(tvb, voff+2);
 				}
 				break;
 
 			case 53:
-				*dhcp_type_p =
-				    val_to_str(pinfo->pool, tvb_get_uint8(tvb, voff+2),
-					opt53_text,
-					"Unknown Message Type (0x%02x)");
+				if (optlen != 0) {
+					*dhcp_type_p = val_to_str(pinfo->pool, tvb_get_uint8(tvb, voff+2),
+						opt53_text, "Unknown Message Type (0x%02x)");
+				}
 				break;
 
 			case 60:
@@ -2178,6 +2307,7 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 		 */
 		return consumed;
 	}
+#endif
 
 	/* Normal cases */
 	opt = dhcp_get_opt(code);
@@ -2192,6 +2322,10 @@ dhcp_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree, int voff,
 	v_tree = proto_item_add_subtree(vti, ett_dhcp_option);
 	proto_tree_add_item(v_tree, hf_dhcp_option_length, tvb, voff+1, 1, ENC_BIG_ENDIAN);
 
+#ifdef HAVE_RUST_DISSECTORS
+	if (status == WS_DHCP_OPTION_MISSING_VALUE)
+		tvb_ensure_bytes_exist(tvb, voff + 2, optlen);
+#endif
 	ti_value = proto_tree_add_item(v_tree, hf_dhcp_option_value, tvb, voff+2, optlen, ENC_NA);
 	proto_item_set_hidden(ti_value);
 
@@ -2292,91 +2426,48 @@ typedef unsigned(*test_option_len_t)(unsigned);
 static bool
 test_encapsulated_vendor_options(tvbuff_t *tvb, unsigned optoff, unsigned optend, test_option_len_t test_len)
 {
-	uint8_t	subopt;
-	uint8_t	subopt_len;
-
 	while (optoff < optend) {
-		subopt = tvb_get_uint8(tvb, optoff);
-		optoff++;
+		struct ws_dhcp_option parsed;
+		uint8_t status = dhcp_read_suboption(tvb, optoff, optend, WS_DHCP_ENCAPSULATED_OPTIONS, &parsed);
 
-		/* Skip padding */
-		if (subopt == 0)
-			continue;
-		/* We are done, skip any remaining bytes */
-		if (subopt == 255)
+		if (status == WS_DHCP_OPTION_END)
 			break;
-
-		/* We expect a length byte next */
-		if (optoff >= optend)
+		if (status != WS_DHCP_OPTION_VALUE && status != WS_DHCP_OPTION_PADDING)
 			return false;
-		subopt_len = tvb_get_uint8(tvb, optoff);
-
-		if (test_len) {
-			unsigned expected_subopt_len = test_len(subopt);
-			if (expected_subopt_len && expected_subopt_len != subopt_len)
+		if (status == WS_DHCP_OPTION_VALUE && test_len) {
+			unsigned expected_subopt_len = test_len(parsed.code);
+			if (expected_subopt_len && expected_subopt_len != parsed.length)
 				return false;
 		}
-		optoff++;
-
-		/* Check remaining room for suboption in option */
-		if (optoff + subopt_len > optend)
-			return false;
-		optoff += subopt_len;
+		optoff += parsed.span;
 	}
 	return true;
 }
 
-/* Note that Option 43 encapsulated vendor-specific options (RFC 2132 8.4)
- * treat option 0 as padding and option 255 as end of suboptions, unlike
- * Option 125 which does not treat them specially (RFC 3925 4).
- */
-static int
-dissect_option43_generic_suboption(packet_info *pinfo, proto_item *v_ti, proto_tree *v_tree,
-				 tvbuff_t *tvb)
+/* RFC 2132 section 8.4 allows padding and end markers in Option 43. */
+static unsigned
+dissect_option43_generic_suboption(proto_tree *v_tree, tvbuff_t *tvb)
 {
-	unsigned    suboptoff = 0;
-	unsigned    optend = tvb_reported_length(tvb);
-	uint8_t	    subopt;
-	uint32_t	    subopt_len;
+	unsigned optend = tvb_reported_length(tvb);
+	struct ws_dhcp_option parsed;
+	uint8_t status = dhcp_read_suboption(tvb, 0, optend, WS_DHCP_ENCAPSULATED_OPTIONS, &parsed);
 	proto_item *item;
 	proto_tree *sub_tree;
 
-	item = proto_tree_add_item_ret_uint8(v_tree, hf_dhcp_option43_suboption, tvb, suboptoff, 1, ENC_NA, &subopt);
-
-	suboptoff+=1;
-
-	if (subopt == 0) {
-		/* Padding */
-		return suboptoff;
-	}
-
-	if (subopt == 255) {
-		/* END */
-		/* XXX - Should there be expert info if there are more bytes? */
+	/* The stream has already passed test_encapsulated_vendor_options(). */
+	if (status != WS_DHCP_OPTION_VALUE && status != WS_DHCP_OPTION_PADDING && status != WS_DHCP_OPTION_END)
 		return optend;
-	}
 
-	if (suboptoff >= optend) {
-		expert_add_info_format(pinfo, v_ti, &ei_dhcp_missing_subopt_length,
-									"Suboption %d: no room left in option for suboption length", subopt);
+	item = proto_tree_add_uint(v_tree, hf_dhcp_option43_suboption, tvb, 0, 1, parsed.code);
+	if (status == WS_DHCP_OPTION_END)
 		return optend;
-	}
+	if (status == WS_DHCP_OPTION_PADDING)
+		return parsed.span;
 
 	sub_tree = proto_item_add_subtree(item, ett_dhcp_option43_suboption);
-	proto_tree_add_item_ret_uint(sub_tree, hf_dhcp_suboption_length, tvb, suboptoff, 1, ENC_NA, &subopt_len);
-	suboptoff++;
-
-	if (suboptoff+subopt_len > optend) {
-		expert_add_info_format(pinfo, item, &ei_dhcp_missing_subopt_value,
-						"Suboption %d: no room left in option for suboption value", subopt);
-		return optend;
-	}
-
-	proto_tree_add_item(sub_tree, hf_dhcp_option43_value, tvb, suboptoff, subopt_len, ENC_NA);
-	suboptoff+= subopt_len;
-
-	return suboptoff;
-
+	proto_tree_add_uint(sub_tree, hf_dhcp_suboption_length, tvb, 1, 1, parsed.length);
+	proto_tree_add_item(sub_tree, hf_dhcp_option43_value, tvb, 2, parsed.length, ENC_NA);
+	return parsed.span;
 }
 
 static int
@@ -2389,7 +2480,7 @@ dissect_dhcpopt_vendor_specific_info(tvbuff_t *tvb, packet_info *pinfo, proto_tr
 		if (test_encapsulated_vendor_options(tvb, offset, tvb_reported_length(tvb), NULL)) {
 			/* Generic encapsulated options per RFC 2132 8.4 */
 			while (tvb_reported_length_remaining(tvb, offset)) {
-				offset += dissect_option43_generic_suboption(pinfo, proto_tree_get_parent(tree), tree, tvb_new_subset_remaining(tvb, offset));
+				offset += dissect_option43_generic_suboption(tree, tvb_new_subset_remaining(tvb, offset));
 			}
 		} else {
 			/* Default Vendor-Specific Info.. display in bytes */
@@ -3827,25 +3918,29 @@ dhcp_dhcp_decode_agent_info(packet_info *pinfo, proto_item *v_ti, proto_tree *v_
 		{152, {"Server ID Override (Cisco proprietary)", ipv4, &hf_dhcp_option82_server_id_override_cisco}} /* [RFC 5107] */
 	};
 
-	subopt = tvb_get_uint8(tvb, optoff);
+	struct ws_dhcp_option parsed;
+	uint8_t status = dhcp_read_suboption(tvb, optoff, optend, WS_DHCP_SUBOPTIONS, &parsed);
+	if (status == WS_DHCP_OPTION_EMPTY || status == WS_DHCP_OPTION_INVALID_ARGUMENT)
+		return optend;
+	subopt = parsed.code;
 	suboptoff++;
-
-	if (suboptoff >= optend) {
+	if (status == WS_DHCP_OPTION_MISSING_LENGTH) {
 		expert_add_info_format(pinfo, v_ti, &ei_dhcp_missing_subopt_length,
 									"Suboption %d: no room left in option for suboption length", subopt);
 		return (optend);
 	}
 
-	subopt_len = tvb_get_uint8(tvb, suboptoff);
+	subopt_len = parsed.length;
+	unsigned display_span = MIN(parsed.span, optend - optoff);
 	vti = proto_tree_add_uint_format_value(v_tree, hf_dhcp_option82_suboption,
-		tvb, optoff, subopt_len+2, subopt, "(%d) %s", subopt, val_to_str_const(subopt, option82_suboption_vals, "Unknown"));
+		tvb, optoff, display_span, subopt, "(%d) %s", subopt, val_to_str_const(subopt, option82_suboption_vals, "Unknown"));
 
 	o82_v_tree = proto_item_add_subtree(vti, ett_dhcp_option82_suboption);
 	proto_tree_add_item(o82_v_tree, hf_dhcp_suboption_length, tvb, suboptoff, 1, ENC_BIG_ENDIAN);
 	suboptoff++;
 
 	subopt_end = suboptoff+subopt_len;
-	if (subopt_end > optend) {
+	if (status == WS_DHCP_OPTION_MISSING_VALUE) {
 		expert_add_info_format(pinfo, vti, &ei_dhcp_missing_subopt_value,
 						"Suboption %d: no room left in option for suboption value", subopt);
 		return (optend);
@@ -5708,23 +5803,33 @@ dissect_netware_ip_suboption(packet_info *pinfo, proto_item *v_ti, proto_tree *v
 		/* 11*/ {"Primary DSS",ipv4,&hf_dhcp_option63_primary_dss}
 	};
 
-	subopt = tvb_get_uint8(tvb, optoff);
+	struct ws_dhcp_option parsed;
+	uint8_t status = dhcp_read_suboption(tvb, optoff, optend, WS_DHCP_SUBOPTIONS, &parsed);
+	if (status == WS_DHCP_OPTION_EMPTY || status == WS_DHCP_OPTION_INVALID_ARGUMENT)
+		return optend;
+	subopt = parsed.code;
 	suboptoff++;
-
-	if (suboptoff >= optend) {
+	if (status == WS_DHCP_OPTION_MISSING_LENGTH) {
 		expert_add_info_format(pinfo, v_ti, &ei_dhcp_missing_subopt_length,
 									"Suboption %d: no room left in option for suboption length", subopt);
 		return (optend);
 	}
 
-	subopt_len = tvb_get_uint8(tvb, suboptoff);
+	subopt_len = parsed.length;
+	unsigned display_span = MIN(parsed.span, optend - optoff);
 	vti = proto_tree_add_uint_format_value(v_tree, hf_dhcp_option63_suboption,
-				tvb, optoff, subopt_len+2, subopt, "(%d) %s",
+				tvb, optoff, display_span, subopt, "(%d) %s",
 				subopt, val_to_str_const(subopt, option63_suboption_vals, "Unknown"));
 
 	o63_v_tree = proto_item_add_subtree(vti, ett_dhcp_option63_suboption);
 	proto_tree_add_item(o63_v_tree, hf_dhcp_suboption_length, tvb, suboptoff, 1, ENC_BIG_ENDIAN);
 	suboptoff++;
+
+	if (status == WS_DHCP_OPTION_MISSING_VALUE) {
+		expert_add_info_format(pinfo, vti, &ei_dhcp_missing_subopt_value,
+						"Suboption %d: no room left in option for suboption value", subopt);
+		return optend;
+	}
 
 	ti = proto_tree_add_item(o63_v_tree, hf_dhcp_option63_value, tvb, suboptoff, subopt_len, ENC_NA);
 	proto_item_set_hidden(ti);
@@ -7506,6 +7611,12 @@ dissect_dhcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 	 * and Vendor class identifier options, and any repeated options for
 	 * RFC 3396 long option concatenation.
 	 */
+#ifdef HAVE_RUST_DISSECTORS
+	if (!dhcp_scan_options(tvb, pinfo, voff, eoff, &dhcp_type, &vendor_class_id, &overload, rfc3396_map)) {
+		proto_tree_add_expert(bp_tree, pinfo, &ei_dhcp_option_parse_err, tvb, voff, 0);
+		return tvb_captured_length(tvb);
+	}
+#else
 	tmpvoff = voff;
 	at_end = false;
 	while (tmpvoff < eoff && !at_end) {
@@ -7547,6 +7658,7 @@ dissect_dhcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 				NULL, rfc3396_map);
 		}
 	}
+#endif
 
 	/*
 	 * If there was a DHCP message type option, flag this packet
@@ -7725,10 +7837,16 @@ dissect_dhcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 		tmpvoff_end = FILE_NAME_OFFSET + FILE_NAME_LEN;
 		at_end = false;
 		while (tmpvoff < tmpvoff_end && !at_end) {
-			tmpvoff += dhcp_option(tvb, pinfo, overload_tree, tmpvoff,
+			offset_delta = dhcp_option(tvb, pinfo, overload_tree, tmpvoff,
 				tmpvoff_end, false, &at_end,
 				&dhcp_type, &vendor_class_id,
 				NULL, rfc3396_map);
+			if (offset_delta == 0) {
+				proto_tree_add_expert(overload_tree, pinfo, &ei_dhcp_option_parse_err,
+						tvb, tmpvoff, tmpvoff_end - tmpvoff);
+				break;
+			}
+			tmpvoff += offset_delta;
 		}
 		if (!at_end)
 		{
@@ -7745,10 +7863,16 @@ dissect_dhcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_
 		tmpvoff_end = SERVER_NAME_OFFSET + SERVER_NAME_LEN;
 		at_end = false;
 		while (tmpvoff < tmpvoff_end && !at_end) {
-			tmpvoff += dhcp_option(tvb, pinfo, overload_tree, tmpvoff,
+			offset_delta = dhcp_option(tvb, pinfo, overload_tree, tmpvoff,
 				tmpvoff_end, false, &at_end,
 				&dhcp_type, &vendor_class_id,
 				NULL, rfc3396_map);
+			if (offset_delta == 0) {
+				proto_tree_add_expert(overload_tree, pinfo, &ei_dhcp_option_parse_err,
+						tvb, tmpvoff, tmpvoff_end - tmpvoff);
+				break;
+			}
+			tmpvoff += offset_delta;
 		}
 		if (!at_end)
 		{

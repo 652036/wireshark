@@ -38,6 +38,7 @@
 #include <wsutil/str_util.h>
 
 #include "packet-ip.h"
+#include "inet_options.h"
 #include "packet-juniper.h"
 #include "packet-sflow.h"
 #include "packet-gre.h"
@@ -1615,7 +1616,8 @@ dissect_ip_options(tvbuff_t *tvb, int offset, unsigned length,
   tvbuff_t         *next_tvb;
 
   while (length > 0) {
-    opt = tvb_get_uint8(tvb, offset);
+    const struct ws_inet_option header = inet_read_option(tvb, offset, length, false);
+    opt = header.kind;
     --length;      /* account for type byte */
 
     if ((opt == IPOPT_EOOL) || (opt == IPOPT_NOP)) {
@@ -1659,7 +1661,7 @@ dissect_ip_options(tvbuff_t *tvb, int offset, unsigned length,
       }
 
       /* Option has a length. Is it in the packet? */
-      if (length == 0) {
+      if (header.status == WS_INET_NO_LENGTH) {
         /* Bogus - packet must at least include option code byte and
            length byte! */
         proto_tree_add_expert_format(opt_tree, pinfo, &ei_ip_opt_len_invalid, tvb, offset, 1,
@@ -1667,16 +1669,16 @@ dissect_ip_options(tvbuff_t *tvb, int offset, unsigned length,
         return;
       }
 
-      optlen = tvb_get_uint8(tvb, offset + 1);  /* total including type, len */
+      optlen = header.length;
       --length;    /* account for length byte */
 
-      if (optlen < 2) {
+      if (header.status == WS_INET_TOO_SHORT) {
         /* Bogus - option length is too short to include option code and option length. */
         proto_tree_add_expert_format(opt_tree, pinfo, &ei_ip_opt_len_invalid, tvb, offset, 2,
                                     "%s (with too-short option length = %u byte%s)",
                                     name, optlen, plurality(optlen, "", "s"));
         return;
-      } else if (optlen - 2 > length) {
+      } else if (header.status == WS_INET_TOO_LONG) {
         /* Bogus - option goes past the end of the header. */
         proto_tree_add_expert_format(opt_tree, pinfo, &ei_ip_opt_len_invalid, tvb, offset, length,
                                     "%s (option length = %u byte%s says option goes past end of options)",
@@ -1715,6 +1717,15 @@ dissect_ip_options(tvbuff_t *tvb, int offset, unsigned length,
 static int
 get_dst_offset(tvbuff_t *tvb, int offset, unsigned length)
 {
+#ifdef HAVE_RUST_DISSECTORS
+  const unsigned captured = tvb_captured_length_remaining(tvb, offset);
+  const unsigned size = MIN(captured, length);
+  const uint8_t *bytes = size ? tvb_get_ptr(tvb, offset, size) : NULL;
+  const struct ws_inet_route route = ws_inet_destination(bytes, size, length);
+  if (route.needed != 0)
+    tvb_ensure_bytes_exist(tvb, offset + route.needed - 1, 1);
+  return route.end;
+#else
   unsigned char     opt;
   unsigned          len;
   int               orig_offset = offset;
@@ -1766,6 +1777,7 @@ get_dst_offset(tvbuff_t *tvb, int offset, unsigned length)
   }
 
   return 0;
+#endif
 }
 
 /* Returns the valid ttl for the group address */

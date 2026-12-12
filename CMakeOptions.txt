@@ -91,6 +91,7 @@ option(ENABLE_PCAP       "Enable libpcap support (required for capturing)" ON)
 option(BUILD_SHARED_LIBS            "Build Wireshark libraries as shared" ON)
 option(USE_STATIC               "Always link statically with external libraries" OFF)
 option(ENABLE_PLUGINS           "Build with plugins" ON)
+option(ENABLE_RUST_DISSECTORS   "Build protocol parsers in Rust (requires Cargo)" OFF)
 option(ENABLE_PLUGIN_IFDEMO     "Build with plugin interface demo" OFF)
 
 option(ENABLE_ZLIB       "Build with zlib compression support" ON)

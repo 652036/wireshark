@@ -20,6 +20,9 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include "wscbor.h"
+#ifdef HAVE_RUST_DISSECTORS
+#include "rust/cbor.h"
+#endif
 
 /// Pseudo-protocol to register expert info
 static int proto_wscbor;
@@ -54,6 +57,18 @@ typedef struct {
     uint64_t rawvalue;
 } wscbor_head_t;
 
+#ifdef HAVE_RUST_DISSECTORS
+/* Keep the original TVB read for an absent first octet. For a truncated
+ * argument the first octet is already known to exist. */
+static void wscbor_check_header_bytes(tvbuff_t *tvb, unsigned offset, uint8_t octets) {
+    if (octets == 1) {
+        (void)tvb_get_uint8(tvb, offset);
+    }
+    else {
+        tvb_ensure_bytes_exist(tvb, offset + 1, octets - 1);
+    }
+}
+#else
 /** Read the raw value from a CBOR head.
  * @param[in,out] head The head to read into.
  * @param tvb The buffer to read from.
@@ -83,6 +98,7 @@ static void wscbor_read_unsigned(wscbor_head_t *head, tvbuff_t *tvb) {
             break;
     }
 }
+#endif
 
 /** Read just the CBOR head octet.
  * @param alloc The allocator to use.
@@ -97,6 +113,22 @@ static wscbor_head_t * wscbor_head_read(wmem_allocator_t *alloc, tvbuff_t *tvb, 
     wscbor_head_t *head = wmem_new0(alloc, wscbor_head_t);
 
     head->start = *offset;
+#ifdef HAVE_RUST_DISSECTORS
+    const unsigned captured = tvb_captured_length_remaining(tvb, head->start);
+    const unsigned size = MIN(captured, WS_CBOR_MAX_HEADER_SIZE);
+    const uint8_t *bytes = size ? tvb_get_ptr(tvb, head->start, size) : NULL;
+    const struct ws_cbor_header decoded = ws_cbor_read_header(bytes, size);
+    if (decoded.octets > size) {
+        wscbor_check_header_bytes(tvb, head->start, decoded.octets);
+    }
+    head->length = decoded.octets;
+    head->type_major = decoded.major;
+    head->type_minor = decoded.minor;
+    head->rawvalue = decoded.value;
+    if (decoded.invalid) {
+        head->error = &ei_cbor_invalid;
+    }
+#else
     const uint8_t first = tvb_get_uint8(tvb, head->start);
     head->length += 1;
 
@@ -127,6 +159,7 @@ static wscbor_head_t * wscbor_head_read(wmem_allocator_t *alloc, tvbuff_t *tvb, 
             head->error = &ei_cbor_invalid;
             break;
     }
+#endif
 
     if (ckd_add(offset, *offset, head->length)) {
         THROW(ReportedBoundsError);
@@ -459,6 +492,25 @@ static bool wscbor_skip_next_item_internal(wmem_allocator_t *alloc, tvbuff_t *tv
 }
 
 bool wscbor_skip_next_item(wmem_allocator_t *alloc, tvbuff_t *tvb, int *offset) {
+#ifdef HAVE_RUST_DISSECTORS
+    DISSECTOR_ASSERT(alloc != NULL);
+    DISSECTOR_ASSERT(offset != NULL);
+    DISSECTOR_ASSERT(tvb != NULL);
+
+    const unsigned size = tvb_captured_length_remaining(tvb, *offset);
+    if (*offset >= 0 && size <= INT_MAX) {
+        const uint8_t *bytes = size ? tvb_get_ptr(tvb, *offset, size) : NULL;
+        const struct ws_cbor_scan_result result = ws_cbor_skip_item(bytes, size, *offset, prefs.gui_max_tree_depth);
+        *offset = result.offset;
+        if (result.status == WS_CBOR_TRUNCATED) {
+            wscbor_check_header_bytes(tvb, *offset, result.needed);
+        }
+        else if (result.status == WS_CBOR_OFFSET_OVERFLOW) {
+            THROW(ReportedBoundsError);
+        }
+        return result.status == WS_CBOR_COMPLETE;
+    }
+#endif
     return wscbor_skip_next_item_internal(alloc, tvb, offset, NULL, 0);
 }
 

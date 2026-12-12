@@ -73,6 +73,7 @@
 #include "packet-arp.h"
 #include "packet-dns.h"
 #include "packet-radius.h"
+#include "epan/rust/dhcpv6.h"
 
 void proto_register_dhcpv6(void);
 void proto_reg_handoff_dhcpv6(void);
@@ -425,6 +426,9 @@ static dissector_table_t dhcpv6_enterprise_opts_dissector_table;
 #define DHCPV4_QUERY            20  /* [RFC7341] */
 #define DHCPV4_RESPONSE         21  /* [RFC7341] */
 #define ADDR_REG_INFORM         36  /* [RFC9686] */
+
+#define DHCPV6_CLIENT_SERVER_HEADER_LEN 4
+#define DHCPV6_RELAY_HEADER_LEN 34
 #define ADDR_REG_REPLY          37  /* [RFC9686] */
 /* TODO: add support the following message types */
 #define ACTIVELEASEQUERY        22  /* [RFC7653] */
@@ -2108,6 +2112,53 @@ cablelabs_fmt_dpoe_server_version( char *result, uint32_t revision )
    snprintf( result, ITEM_LABEL_LENGTH, "%d.%02d", (uint8_t)(( revision & 0xFF00 ) >> 8), (uint8_t)(revision & 0xFF) );
 }
 
+static uint8_t
+dhcpv6_read_option(tvbuff_t *tvb, unsigned offset, unsigned remaining, struct ws_dhcpv6_option *option)
+{
+    unsigned captured = MIN(remaining, tvb_captured_length_remaining(tvb, offset));
+#ifdef HAVE_RUST_DISSECTORS
+    /* Rust borrows a checked range inside the enclosing option or message. */
+    unsigned header_length = MIN(captured, 4U);
+    const uint8_t *option_bytes = header_length ? tvb_get_ptr(tvb, offset, header_length) : NULL;
+    uint8_t status = ws_dhcpv6_read_option(option_bytes, captured, remaining, option);
+    if (status == WS_DHCPV6_CAPTURE_TRUNCATED_HEADER)
+        tvb_ensure_bytes_exist(tvb, offset, 4);
+    return status;
+#else
+    if (remaining < 4)
+        return WS_DHCPV6_SHORT_HEADER;
+    option->code = tvb_get_ntohs(tvb, offset);
+    option->length = tvb_get_ntohs(tvb, offset + 2);
+    if (option->length + 4U > remaining)
+        return WS_DHCPV6_SHORT_VALUE;
+    if (option->length + 4U > captured)
+        return WS_DHCPV6_CAPTURE_TRUNCATED_VALUE;
+    return WS_DHCPV6_COMPLETE;
+#endif
+}
+
+/* An option's reported length still permits partial dissection when capture
+ * truncation, rather than its wire length, leaves some bytes unavailable. */
+static bool
+dhcpv6_option_header_present(uint8_t status)
+{
+    return status == WS_DHCPV6_COMPLETE || status == WS_DHCPV6_SHORT_VALUE ||
+           status == WS_DHCPV6_CAPTURE_TRUNCATED_VALUE;
+}
+
+static bool
+dhcpv6_read_suboption(tvbuff_t *tvb, unsigned offset, unsigned remaining,
+                     packet_info *pinfo, proto_item *item, const char *name,
+                     struct ws_dhcpv6_option *option)
+{
+    uint8_t status = dhcpv6_read_option(tvb, offset, remaining, option);
+    if (!dhcpv6_option_header_present(status) || status == WS_DHCPV6_SHORT_VALUE) {
+        expert_add_info_format(pinfo, item, &ei_dhcpv6_malformed_option, "%s: suboption too %s",
+                               name, status == WS_DHCPV6_SHORT_VALUE ? "long" : "short");
+        return false;
+    }
+    return true;
+}
 
 /* Returns the number of bytes consumed by this option. */
 static int
@@ -2126,14 +2177,16 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
     uint16_t    duidtype;
     uint32_t    enterprise_no, temp_uint32;
     unsigned    auth_protocol;
+    unsigned    remaining = tvb_reported_length_remaining(tvb, off);
+    struct ws_dhcpv6_option parsed;
+    uint8_t     status = dhcpv6_read_option(tvb, off, remaining, &parsed);
 
     /* option type and length must be present */
-    if (tvb_reported_length_remaining(tvb, off) < 4) {
-        return tvb_reported_length_remaining(tvb, off);
-    }
+    if (!dhcpv6_option_header_present(status))
+        return remaining;
 
-    opttype = tvb_get_ntohs(tvb, off);
-    optlen  = tvb_get_ntohs(tvb, off + 2);
+    opttype = parsed.code;
+    optlen  = parsed.length;
 
     opt_type_str = val_to_str_ext(pinfo->pool, opttype, &opttype_vals_ext, "DHCP option %u");
     option_item = proto_tree_add_none_format(bp_tree, hf_option, tvb, off, 4 + optlen,
@@ -2141,18 +2194,18 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
 
     subtree = proto_item_add_subtree(option_item, ett_dhcpv6_option);
 
-    proto_tree_add_item(subtree, hf_option_type_num, tvb, off, 2, ENC_BIG_ENDIAN);
+    proto_tree_add_uint(subtree, hf_option_type_num, tvb, off, 2, opttype);
     /* hf_option_type_num can be filtered via the value string; this is
      * for backwards compatibility. Take the minimum for the length because
      * FT_STRING, unlike FT_PROTOCOL, FT_NONE, & FT_BYTES, does not
      * automatically truncate the length. */
     ti = proto_tree_add_string_format(subtree, hf_option_type_str, tvb, off, MIN(4 + optlen, tvb_captured_length_remaining(tvb, off)), opt_type_str, "%s", opt_type_str);
     proto_item_set_hidden(ti);
-    ti = proto_tree_add_item(subtree, hf_option_length, tvb, off + 2, 2, ENC_BIG_ENDIAN);
+    ti = proto_tree_add_uint(subtree, hf_option_length, tvb, off + 2, 2, optlen);
     /* all option data must be present */
-    if (tvb_reported_length_remaining(tvb, off) < (4 + optlen)) {
+    if (status == WS_DHCPV6_SHORT_VALUE) {
         expert_add_info(pinfo, ti, &ei_dhcpv6_bogus_length);
-        return tvb_reported_length_remaining(tvb, off);
+        return remaining;
     }
 
     off += 4;
@@ -2264,20 +2317,16 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
         }
         temp_optlen = 0;
         while (optlen > temp_optlen) {
-            if (optlen - temp_optlen < 4) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "NTP Server: suboption too short");
+            struct ws_dhcpv6_option suboption;
+            if (!dhcpv6_read_suboption(opt_tvb, temp_optlen, optlen - temp_optlen,
+                                      pinfo, option_item, "NTP Server", &suboption))
                 break;
-            }
-            subopt_type = tvb_get_ntohs(tvb, off + temp_optlen);
-            subopt_len = tvb_get_ntohs(tvb,  off + 2 + temp_optlen);
-            if (subopt_len + 4 > optlen - temp_optlen) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "NTP Server: suboption too long");
-                break;
-            }
+            subopt_type = suboption.code;
+            subopt_len = suboption.length;
             subtree_2 = proto_tree_add_subtree(subtree, tvb, off+temp_optlen, 4 + subopt_len, ett_dhcpv6_netserver_option, &ti,
                                      val_to_str(pinfo->pool, subopt_type, ntp_server_opttype_vals, "NTP Server suboption %u"));
-            proto_tree_add_item(subtree_2, hf_option_ntpserver_type,   tvb, off + temp_optlen,     2, ENC_BIG_ENDIAN);
-            proto_tree_add_item(subtree_2, hf_option_ntpserver_length, tvb, off + temp_optlen + 2, 2, ENC_BIG_ENDIAN);
+            proto_tree_add_uint(subtree_2, hf_option_ntpserver_type,   tvb, off + temp_optlen,     2, subopt_type);
+            proto_tree_add_uint(subtree_2, hf_option_ntpserver_length, tvb, off + temp_optlen + 2, 2, subopt_len);
             temp_optlen += 4;
             switch (subopt_type) {
             case NTP_SUBOPTION_SRV_ADDR:
@@ -2621,26 +2670,19 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
         // Find a per-vendor dissector or fallback to the generic-enterprise-dissector.
         if (!dissector_try_uint_with_data(dhcpv6_enterprise_opts_dissector_table, enterprise_no, opt_tvb, pinfo, subtree, false, &msgtype)) {
             proto_tree_add_item(subtree, hf_vendoropts_enterprise, tvb, off, 4, ENC_BIG_ENDIAN);
-            unsigned optoffset = 0;
+            unsigned optoffset = 4;
 
-            while (optlen - 4 > optoffset) {
-                unsigned olen;
-
-                if (optlen - 4 - optoffset < 4) {
-                    expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "VENDOR_OPTS: suboption too short");
+            while (optlen > optoffset) {
+                struct ws_dhcpv6_option suboption;
+                if (!dhcpv6_read_suboption(opt_tvb, optoffset, optlen - optoffset,
+                                          pinfo, option_item, "VENDOR_OPTS", &suboption))
                     break;
-                }
-                olen = tvb_get_ntohs(tvb, off + optoffset + 6);
-                if (olen > optlen - 8 - optoffset) {
-                    expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "VENDOR_OPTS: suboption too long");
-                    break;
-                }
-                subtree_2 = proto_tree_add_subtree(subtree, tvb, off + optoffset + 4,
-                                         4 + olen, ett_dhcpv6_option_vsoption, NULL, "option");
-                proto_tree_add_item(subtree_2, hf_vendoropts_enterprise_option_code, tvb, off + optoffset + 4, 2, ENC_BIG_ENDIAN);
-                proto_tree_add_item(subtree_2, hf_vendoropts_enterprise_option_length, tvb, off + optoffset + 6, 2, ENC_BIG_ENDIAN);
-                proto_tree_add_item(subtree_2, hf_vendoropts_enterprise_option_data, tvb, off + optoffset + 8, olen, ENC_NA);
-                optoffset += (4 + olen);
+                subtree_2 = proto_tree_add_subtree(subtree, tvb, off + optoffset,
+                                         4 + suboption.length, ett_dhcpv6_option_vsoption, NULL, "option");
+                proto_tree_add_uint(subtree_2, hf_vendoropts_enterprise_option_code, tvb, off + optoffset, 2, suboption.code);
+                proto_tree_add_uint(subtree_2, hf_vendoropts_enterprise_option_length, tvb, off + optoffset + 2, 2, suboption.length);
+                proto_tree_add_item(subtree_2, hf_vendoropts_enterprise_option_data, tvb, off + optoffset + 4, suboption.length, ENC_NA);
+                optoffset += 4 + suboption.length;
             }
         }
         break;
@@ -3105,21 +3147,17 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
     case OPTION_IPV6_ADDRESS_MOS:
         temp_optlen = 0;
         while (optlen > temp_optlen) {
-            if (optlen - temp_optlen < 4) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "MoS IPv6 Address: suboption too short");
+            struct ws_dhcpv6_option suboption;
+            if (!dhcpv6_read_suboption(opt_tvb, temp_optlen, optlen - temp_optlen,
+                                      pinfo, option_item, "MoS IPv6 Address", &suboption))
                 break;
-            }
-            subopt_len = tvb_get_ntohs(tvb, off + temp_optlen + 2);
-            if (subopt_len + 4 > optlen - temp_optlen) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "MoS IPv6 Address: suboption too long");
-                break;
-            }
+            subopt_len = suboption.length;
             if ( subopt_len % 16) {
                 expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "MoS IPv6 Address: malformed suboption");
                 break;
             }
-            proto_tree_add_item(subtree, hf_mos_address_code, tvb, off + temp_optlen, 2, ENC_BIG_ENDIAN);
-            proto_tree_add_item(subtree, hf_mos_address_len, tvb, off + temp_optlen + 2, 2, ENC_BIG_ENDIAN);
+            proto_tree_add_uint(subtree, hf_mos_address_code, tvb, off + temp_optlen, 2, suboption.code);
+            proto_tree_add_uint(subtree, hf_mos_address_len, tvb, off + temp_optlen + 2, 2, subopt_len);
             for (i = 0; i < subopt_len; i += 16) {
                 proto_tree_add_item(subtree, hf_mos_address_ipv6_addr, tvb, off + temp_optlen + 4 + i, 16, ENC_NA);
             }
@@ -3188,17 +3226,13 @@ dhcpv6_option(tvbuff_t *tvb, packet_info *pinfo, proto_tree *bp_tree,
     case OPTION_IPV6_FQDN_MOS:
         temp_optlen = 0;
         while (optlen > temp_optlen) {
-            if (optlen - temp_optlen < 4) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "MoS IPv6 FQDN: suboption too short");
+            struct ws_dhcpv6_option suboption;
+            if (!dhcpv6_read_suboption(opt_tvb, temp_optlen, optlen - temp_optlen,
+                                      pinfo, option_item, "MoS IPv6 FQDN", &suboption))
                 break;
-            }
-            subopt_len = tvb_get_ntohs(tvb, off + temp_optlen + 2);
-            if (subopt_len + 4 > optlen - temp_optlen) {
-                expert_add_info_format(pinfo, option_item, &ei_dhcpv6_malformed_option, "MoS IPv6 FQDN: suboption too long");
-                break;
-            }
-            proto_tree_add_item(subtree, hf_mos_address_code, tvb, off + temp_optlen, 2, ENC_BIG_ENDIAN);
-            proto_tree_add_item(subtree, hf_mos_address_len, tvb, off + temp_optlen + 2, 2, ENC_BIG_ENDIAN);
+            subopt_len = suboption.length;
+            proto_tree_add_uint(subtree, hf_mos_address_code, tvb, off + temp_optlen, 2, suboption.code);
+            proto_tree_add_uint(subtree, hf_mos_address_len, tvb, off + temp_optlen + 2, 2, subopt_len);
             dhcpv6_domain(subtree, option_item, pinfo, hf_mos_address_ipv6_fqdn, tvb, off + temp_optlen + 4, subopt_len);
             temp_optlen += subopt_len + 4;
         }
@@ -3534,7 +3568,27 @@ dissect_dhcpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree        *bp_tree = NULL;
     proto_item        *ti;
     uint8_t            msgtype;
+    unsigned           header_length;
+    bool               relay;
+#ifdef HAVE_RUST_DISSECTORS
+    struct ws_dhcpv6_message header;
+    unsigned captured = MIN(tvb_captured_length_remaining(tvb, off), DHCPV6_RELAY_HEADER_LEN);
+    const uint8_t *header_bytes = captured ? tvb_get_ptr(tvb, off, captured) : NULL;
+    uint8_t header_status = ws_dhcpv6_read_message(header_bytes, captured, &header);
+    if (header_status == WS_DHCPV6_INVALID_ARGUMENT)
+        return;
+    if (header.length == 0) {
+        tvb_ensure_bytes_exist(tvb, off, 1);
+        return;
+    }
+    msgtype = header.type;
+    relay = header.relay != 0;
+    header_length = header.length;
+#else
     msgtype = tvb_get_uint8(tvb, off);
+    relay = msgtype == RELAY_FORW || msgtype == RELAY_REPLY;
+    header_length = relay ? DHCPV6_RELAY_HEADER_LEN : DHCPV6_CLIENT_SERVER_HEADER_LEN;
+#endif
 
     col_append_fstr(pinfo->cinfo, COL_INFO, "%s ", val_to_str_ext(pinfo->pool, msgtype, &msgtype_vals_ext, "Message Type %u"));
 
@@ -3544,7 +3598,7 @@ dissect_dhcpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     }
 
 
-    if ((msgtype == RELAY_FORW) || (msgtype == RELAY_REPLY)) {
+    if (relay) {
         const uint8_t previous_hopcount = hpi.hopcount;
         proto_item *previous_pi = hpi.pi;
         if (tree) {
@@ -3555,7 +3609,13 @@ dissect_dhcpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
 
         }
         /* Check the hopcount not exceed the HOP_COUNT_LIMIT */
+#ifdef HAVE_RUST_DISSECTORS
+        if (header_status != WS_DHCPV6_COMPLETE)
+            tvb_ensure_bytes_exist(tvb, off + 1, 1);
+        hpi.hopcount = header.hop_count;
+#else
         hpi.hopcount = tvb_get_uint8(tvb, off + 1);
+#endif
         if (hpi.hopcount > HOP_COUNT_LIMIT) {
           expert_add_info_format(pinfo, hpi.pi, &ei_dhcpv6_error_hopcount, "Hopcount (%d) exceeds the maximum limit HOP_COUNT_LIMIT (%d)", hpi.hopcount, HOP_COUNT_LIMIT);
         }
@@ -3565,8 +3625,8 @@ dissect_dhcpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         }
         hpi.relay_message_previously_detected = true;
         col_append_fstr(pinfo->cinfo, COL_INFO, "L: %s ", tvb_ip6_to_str(pinfo->pool, tvb, off + 2));
-        off += 34;
     } else {
+        uint32_t xid;
         /* Check the inner hopcount equals 0 */
         if (hpi.hopcount) {
             expert_add_info_format(pinfo, hpi.pi, &ei_dhcpv6_error_hopcount, "Hopcount of most inner message has to equal 0 instead of %d", hpi.hopcount);
@@ -3575,10 +3635,17 @@ dissect_dhcpv6(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             proto_tree_add_item(bp_tree, hf_dhcpv6_msgtype, tvb, off, 1, ENC_BIG_ENDIAN);
             proto_tree_add_item(bp_tree, hf_dhcpv6_xid, tvb, off + 1, 3, ENC_BIG_ENDIAN);
         }
-        col_append_fstr(pinfo->cinfo, COL_INFO, "XID: 0x%06x ", tvb_get_ntoh24(tvb, off + 1));
-        off += 4;
+#ifdef HAVE_RUST_DISSECTORS
+        if (header_status != WS_DHCPV6_COMPLETE)
+            tvb_ensure_bytes_exist(tvb, off + 1, 3);
+        xid = header.transaction_id;
+#else
+        xid = tvb_get_ntoh24(tvb, off + 1);
+#endif
+        col_append_fstr(pinfo->cinfo, COL_INFO, "XID: 0x%06x ", xid);
     }
 
+    off += header_length;
     while (tvb_reported_length_remaining(tvb, off))
         off += dhcpv6_option(tvb, pinfo, bp_tree, off, proto_dhcpv6, hpi, msgtype);
 }

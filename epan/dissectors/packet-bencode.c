@@ -17,6 +17,11 @@
 #include <epan/expert.h>
 #include <epan/strutil.h>
 
+#ifdef HAVE_RUST_DISSECTORS
+#include <epan/exceptions.h>
+#include "epan/rust/bencode.h"
+#endif
+
 void proto_register_bencode(void);
 
 static int proto_bencode;
@@ -41,6 +46,126 @@ static expert_field ei_bencode_dict_key;
 static expert_field ei_bencode_dict_value;
 static expert_field ei_bencode_invalid;
 
+#ifdef HAVE_RUST_DISSECTORS
+typedef struct {
+   proto_tree *collection;
+   proto_tree *tree;
+   proto_item *entry;
+} bencode_tree_frame;
+
+static void
+present_bencode_string(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_item *entry,
+                       const ws_rust_bencode_event_t *event, const char *label)
+{
+   if (tree) {
+      unsigned value_offset = event->offset + event->prefix_length;
+      unsigned value_length = event->length - event->prefix_length;
+      proto_tree_add_uint(tree, hf_bencode_str_length, tvb, event->offset, event->prefix_length, value_length);
+      proto_tree_add_item(tree, hf_bencode_str, tvb, value_offset, value_length, ENC_ASCII);
+      if (entry) {
+         proto_item_append_text(entry, "%s%s", label, tvb_format_text(pinfo->pool, tvb, value_offset, value_length));
+      }
+   }
+}
+
+static void
+dissect_bencoding_rust(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+   unsigned captured_length = tvb_captured_length(tvb);
+   unsigned reported_length = tvb_reported_length(tvb);
+   if (reported_length > INT_MAX) {
+      THROW(ReportedBoundsError);
+   }
+
+   /* Borrow only the captured bytes. Rust returns a missing byte range if a
+    * value header requires data outside the capture. */
+   const uint8_t *data = captured_length ? tvb_get_ptr(tvb, 0, captured_length) : NULL;
+   ws_rust_bencode_parser_t parser = {0};
+   ws_rust_bencode_event_t event;
+   bencode_tree_frame frames[WS_BENCODE_MAX_COLLECTIONS] = {0};
+
+   while (ws_rust_bencode_next(data, captured_length, reported_length, &parser, &event)) {
+      bencode_tree_frame *frame = event.depth ? &frames[event.depth - 1] : NULL;
+      proto_tree *current_tree = frame ? frame->tree : tree;
+      proto_item *entry = frame ? frame->entry : NULL;
+
+      switch (event.kind) {
+      case WS_BENCODE_LIST_START:
+      case WS_BENCODE_DICT_START:
+      {
+         bool is_list = event.kind == WS_BENCODE_LIST_START;
+         proto_item *item = proto_tree_add_item(current_tree, is_list ? hf_bencode_list : hf_bencode_dict,
+                                               tvb, event.offset, event.length, ENC_NA);
+         proto_tree *collection = proto_item_add_subtree(item, is_list ? ett_bencode_list : ett_bencode_dict);
+         frames[event.depth] = (bencode_tree_frame){.collection = collection, .tree = collection};
+         break;
+      }
+
+      case WS_BENCODE_KEY:
+         frame->entry = proto_tree_add_item(frame->collection, hf_bencode_dict_entry, tvb,
+                                            event.offset, event.length, ENC_NA);
+         frame->tree = proto_item_add_subtree(frame->entry, ett_bencode_dict_entry);
+         present_bencode_string(tvb, pinfo, frame->tree, frame->entry, &event, " Key: ");
+         break;
+
+      case WS_BENCODE_ENTRY_END:
+         proto_item_set_len(entry, event.length);
+         frame->tree = frame->collection;
+         frame->entry = NULL;
+         break;
+
+      case WS_BENCODE_STRING:
+         present_bencode_string(tvb, pinfo, current_tree, entry, &event, "  Value: ");
+         break;
+
+      case WS_BENCODE_INTEGER:
+         if (current_tree) {
+            proto_tree_add_int64(current_tree, hf_bencode_int, tvb, event.offset, event.length, event.integer);
+            if (entry) {
+               proto_item_append_text(entry, "  Value: %" PRId64, event.integer);
+            }
+         }
+         break;
+
+      case WS_BENCODE_TRUNCATED:
+         proto_tree_add_item(current_tree, hf_bencode_truncated_data, tvb, event.offset, event.length, ENC_NA);
+         break;
+
+      case WS_BENCODE_INVALID_STRING:
+         proto_tree_add_expert(current_tree, pinfo, &ei_bencode_str, tvb, event.offset, event.length);
+         break;
+
+      case WS_BENCODE_INVALID_STRING_LENGTH:
+         proto_tree_add_expert(current_tree, pinfo, &ei_bencode_str_length, tvb, event.offset, event.length);
+         break;
+
+      case WS_BENCODE_INVALID_INTEGER:
+         proto_tree_add_expert(current_tree, pinfo, &ei_bencode_int, tvb, event.offset, event.length);
+         break;
+
+      case WS_BENCODE_TOO_DEEP:
+         proto_tree_add_expert_remaining(current_tree, pinfo, &ei_bencode_nest, tvb, event.offset);
+         break;
+
+      case WS_BENCODE_INVALID_KEY:
+         proto_tree_add_expert_remaining(frame->collection, pinfo, &ei_bencode_dict_key, tvb, event.offset);
+         break;
+
+      case WS_BENCODE_INVALID_VALUE:
+         proto_tree_add_expert_remaining(frame->collection, pinfo, &ei_bencode_dict_value, tvb, event.offset);
+         break;
+
+      case WS_BENCODE_INVALID_TYPE:
+         proto_tree_add_expert_remaining(current_tree, pinfo, &ei_bencode_invalid, tvb, event.offset);
+         break;
+
+      case WS_BENCODE_BOUNDS:
+         tvb_ensure_bytes_exist(tvb, event.offset, event.length);
+         THROW(ReportedBoundsError);
+      }
+   }
+}
+#else
 static int dissect_bencoding_str(tvbuff_t *tvb, packet_info *pinfo,
                                  unsigned offset, int length, proto_tree *tree, proto_item *ti, int treeadd)
 {
@@ -300,10 +425,15 @@ static int dissect_bencoding_rec(tvbuff_t *tvb, packet_info *pinfo,
 
    return -1;
 }
+#endif
 
 static int dissect_bencoding(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
+#ifdef HAVE_RUST_DISSECTORS
+   dissect_bencoding_rust(tvb, pinfo, tree);
+#else
    dissect_bencoding_rec(tvb, pinfo, 0, tvb_reported_length(tvb), tree, 0, NULL, 0);
+#endif
    return tvb_captured_length(tvb);
 }
 

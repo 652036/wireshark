@@ -59,6 +59,9 @@
 #include <wiretap/wtap.h>
 
 #include "packet-ber.h"
+#ifdef HAVE_RUST_DISSECTORS
+#include <epan/rust/ber.h>
+#endif
 
 /*
  * Set a limit on recursion so we don't blow away the stack. Another approach
@@ -1191,9 +1194,34 @@ call_ber_syntax_callback(const char *syntax, tvbuff_t *tvb, unsigned offset, pac
 
 /* 8.1 General rules for encoding */
 
+#ifdef HAVE_RUST_DISSECTORS
+static void
+ber_check_status(tvbuff_t *tvb, unsigned offset, unsigned available, uint8_t status)
+{
+    if (status == WS_BER_TRUNCATED) {
+        /* Let the tvbuff distinguish a short capture from a malformed PDU.
+         * Exceptions must only be raised after the Rust function returns. */
+        tvb_ensure_bytes_exist64(tvb, offset, (uint64_t)available + 1);
+    }
+    if (status != WS_BER_OK)
+        THROW(ReportedBoundsError);
+}
+#endif
+
 /*  8.1.2 Identifier octets */
 unsigned
 get_ber_identifier(tvbuff_t *tvb, unsigned offset, int8_t *ber_class, bool *pc, int32_t *tag) {
+#ifdef HAVE_RUST_DISSECTORS
+    /* A 32-bit tag occupies at most five base-128 digits after the ID. */
+    const unsigned captured = tvb_ensure_captured_length_remaining(tvb, offset);
+    const unsigned available = MIN(captured, 6U);
+    const struct ws_ber_identifier id = ws_ber_identifier(tvb_get_ptr(tvb, offset, available), available);
+    ber_check_status(tvb, offset, available, id.status);
+    const int8_t tmp_class = id.ber_class;
+    const bool tmp_pc = id.constructed != 0;
+    const uint32_t tmp_tag = id.tag;
+    offset += id.octets;
+#else
     uint8_t  id, t;
     int8_t   tmp_class;
     bool tmp_pc;
@@ -1226,6 +1254,8 @@ get_ber_identifier(tvbuff_t *tvb, unsigned offset, int8_t *ber_class, bool *pc, 
                 break;
         }
     }
+
+#endif
 
     if (ber_class)
         *ber_class = tmp_class;
@@ -1299,6 +1329,7 @@ dissect_ber_identifier(packet_info *pinfo _U_, proto_tree *tree, tvbuff_t *tvb, 
  */
 /* 8.1.3 Length octets */
 
+#ifndef HAVE_RUST_DISSECTORS
 static unsigned
 // NOLINTNEXTLINE(misc-no-recursion)
 try_get_ber_length(tvbuff_t *tvb, unsigned offset, uint32_t *length, bool *ind, int nest_level) {
@@ -1374,10 +1405,35 @@ try_get_ber_length(tvbuff_t *tvb, unsigned offset, uint32_t *length, bool *ind, 
     return offset;
 }
 
+#endif
+
 unsigned
 get_ber_length(tvbuff_t *tvb, unsigned offset, uint32_t *length, bool *ind)
 {
+#ifdef HAVE_RUST_DISSECTORS
+    /* Only an indefinite length requires access beyond the header. */
+    const uint8_t first = tvb_get_uint8(tvb, offset);
+    unsigned available = tvb_captured_length_remaining(tvb, offset);
+    if (first != 0x80)
+        available = MIN(available, 1U + (first < 0x80 ? 0 : first & 0x7f));
+
+    const struct ws_ber_length decoded = ws_ber_length(tvb_get_ptr(tvb, offset, available),
+                                                       available, BER_MAX_INDEF_NESTING);
+    ber_check_status(tvb, offset, available, decoded.status);
+    if (decoded.last.octets != 0) {
+        /* Implicit tagging uses the last identifier visited during a scan. */
+        last_class = decoded.last.ber_class;
+        last_pc = decoded.last.constructed != 0;
+        last_tag = decoded.last.tag;
+    }
+    if (length)
+        *length = decoded.value;
+    if (ind)
+        *ind = decoded.indefinite != 0;
+    return offset + decoded.octets;
+#else
     return try_get_ber_length(tvb, offset, length, ind, 1);
+#endif
 }
 
 static void
@@ -2890,9 +2946,6 @@ proto_tree_add_debug_text(tree, "CHOICE dissect_ber_choice(%s) entered len:%d\n"
     offset = get_ber_identifier(tvb, offset, &ber_class, &pc, &tag);
     identifier_len = offset - identifier_offset;
     offset = get_ber_length(tvb, offset, &len, &ind);
-    if (ckd_add(&end_offset, offset, len)) {
-        THROW(ReportedBoundsError);
-    }
 
     /* Some sanity checks.
      * The hf field passed to us MUST be an integer type
@@ -2906,6 +2959,9 @@ proto_tree_add_debug_text(tree, "CHOICE dissect_ber_choice(%s) entered len:%d\n"
         case FT_UINT32:
             break;
         default:
+            if (ckd_add(&end_offset, offset, len)) {
+                THROW(ReportedBoundsError);
+            }
             proto_tree_add_expert_format(
                 tree, actx->pinfo, &ei_hf_field_not_integer_type,
                 tvb, identifier_offset, identifier_len,
@@ -2941,6 +2997,11 @@ proto_tree_add_debug_text(tree, "CHOICE testing potential subdissector class[%p]
             || ((ch->ber_class == ber_class) && (ch->tag == -1) && (ch->flags & BER_FLAGS_NOOWNTAG))))
           || (!first_pass && (((ch->ber_class == BER_CLASS_ANY) && (ch->tag == -1)))) /* we failed on the first pass so now try any choices */
         ) {
+            /* An optional CHOICE with no matching tag consumes no bytes.
+             * Only interpret the length as an offset for a selected arm. */
+            if (ckd_add(&end_offset, offset, len)) {
+                THROW(ReportedBoundsError);
+            }
             if (!(ch->flags & BER_FLAGS_NOOWNTAG)) {
                 /* dissect header and len for field */
                 hoffset = dissect_ber_identifier(actx->pinfo, tree, tvb, start_offset, NULL, NULL, NULL);

@@ -19,6 +19,7 @@
 #include "wscbor.h"
 #include <epan/wmem_scopes.h>
 #include <epan/exceptions.h>
+#include <epan/prefs.h>
 #include <wsutil/array.h>
 #include <wsutil/wmem/wmem_list.h>
 #include <wsutil/wmem/wmem_map.h>
@@ -274,6 +275,68 @@ wscbor_test_skip_next_item_multiple(void)
     g_assert_cmpint(offset, ==, 4);
 
     tvb_free(tvb);
+}
+
+static void
+wscbor_test_skip_next_item_nested(void)
+{
+    /* [{1: (_ "hi")}, []], followed by a separate integer. */
+    const uint8_t bytes[] = {0x82, 0xa1, 0x01, 0x9f, 0x62, 'h', 'i', 0xff, 0x80, 0x01};
+    tvbuff_t *tvb = tvb_new_real_data(bytes, sizeof(bytes), sizeof(bytes));
+    unsigned saved_depth = prefs.gui_max_tree_depth;
+    int offset = 0;
+
+    prefs.gui_max_tree_depth = 2;
+    g_assert_false(wscbor_skip_next_item(test_scope, tvb, &offset));
+    g_assert_cmpint(offset, ==, 4);
+
+    prefs.gui_max_tree_depth = 3;
+    offset = 0;
+    g_assert_true(wscbor_skip_next_item(test_scope, tvb, &offset));
+    g_assert_cmpint(offset, ==, 9);
+    g_assert_true(wscbor_skip_next_item(test_scope, tvb, &offset));
+    g_assert_cmpint(offset, ==, 10);
+
+    prefs.gui_max_tree_depth = saved_depth;
+    tvb_free(tvb);
+}
+
+static void
+wscbor_test_skip_next_item_truncated_header(void)
+{
+    /* One complete tag and a two-byte integer argument with one captured byte. */
+    const uint8_t bytes[] = {0xc1, 0x19, 0x12};
+    tvbuff_t *captured = tvb_new_real_data(bytes, sizeof(bytes), sizeof(bytes) + 1);
+    tvbuff_t *reported = tvb_new_real_data(bytes, sizeof(bytes), sizeof(bytes));
+    tvbuff_t *contained = tvb_new_subset_length(reported, 0, sizeof(bytes) + 1);
+    const struct {
+        tvbuff_t *tvb;
+        unsigned long exception;
+    } examples[] = {
+        {captured, BoundsError},
+        {contained, ContainedBoundsError},
+        {reported, ReportedBoundsError},
+    };
+    int *offset = wmem_new(test_scope, int);
+
+    for (size_t i = 0; i < array_length(examples); i++) {
+        volatile unsigned long caught = 0;
+        *offset = 0;
+        TRY {
+            wscbor_skip_next_item(test_scope, examples[i].tvb, offset);
+            g_assert_not_reached();
+        }
+        CATCH_BOUNDS_ERRORS {
+            caught = exc->except_id.except_code;
+        }
+        ENDTRY;
+        g_assert_cmpuint(caught, ==, examples[i].exception);
+        g_assert_cmpint(*offset, ==, 1);
+    }
+
+    wmem_free(test_scope, offset);
+    tvb_free(captured);
+    tvb_free(reported);
 }
 
 static void
@@ -607,6 +670,8 @@ main(int argc, char **argv)
     g_test_add_func("/wscbor/is_indefinite_break", wscbor_test_is_indefinite_break);
     g_test_add_func("/wscbor/skip_next_item/simple", wscbor_test_skip_next_item_simple);
     g_test_add_func("/wscbor/skip_next_item/multiple", wscbor_test_skip_next_item_multiple);
+    g_test_add_func("/wscbor/skip_next_item/nested", wscbor_test_skip_next_item_nested);
+    g_test_add_func("/wscbor/skip_next_item/truncated_header", wscbor_test_skip_next_item_truncated_header);
     g_test_add_func("/wscbor/require_major_type", wscbor_test_require_major_type);
     g_test_add_func("/wscbor/require_boolean/simple", wscbor_test_require_boolean_simple);
     g_test_add_func("/wscbor/require_int64/simple", wscbor_test_require_int64_simple);

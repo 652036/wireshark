@@ -78,6 +78,10 @@
 #include <wsutil/array.h>
 #include <epan/unit_strings.h>
 
+#ifdef HAVE_RUST_DISSECTORS
+#include "epan/rust/dns.h"
+#endif
+
 // parent knob to turn on-off the entire query-response statistics (at runtime)
 // qr = Query-Response
 static bool dns_qr_statistics_enabled = true;
@@ -1485,6 +1489,70 @@ static void qname_host_and_domain(char* name, int name_len, char* host, char* do
   }
 }
 
+#ifdef HAVE_RUST_DISSECTORS
+static void
+parse_dns_record_rust(tvbuff_t *tvb, int offset, int dns_data_offset, size_t encoded_end,
+    uint8_t kind, ws_rust_dns_record_t *record)
+{
+  unsigned captured_length = tvb_captured_length(tvb);
+  unsigned reported_length = tvb_reported_length(tvb);
+
+  if (offset < 0 || dns_data_offset < 0 || reported_length > INT_MAX) {
+    THROW(ReportedBoundsError);
+  }
+
+  /* Compression targets can occur elsewhere in the message. Borrow the
+   * contiguous captured bytes while Rust checks all offsets before reading. */
+  const uint8_t *data = captured_length ? tvb_get_ptr(tvb, 0, captured_length) : NULL;
+  uint8_t status = ws_rust_dns_parse_record(data, captured_length, reported_length,
+      offset, dns_data_offset, encoded_end, kind, record);
+
+  if (status != WS_DNS_OK) {
+    if (status == WS_DNS_BOUNDS && record->error_offset <= UINT_MAX) {
+      /* Preserve tvbuff's distinction between capture truncation and malformed
+       * lengths. Any exception is raised after the Rust call returns. */
+      tvb_ensure_bytes_exist(tvb, (unsigned)record->error_offset, (int)record->error_length);
+    }
+    THROW(ReportedBoundsError);
+  }
+}
+
+static int
+present_dns_name(wmem_allocator_t *scope, const ws_rust_dns_record_t *record,
+    const char **name, int *name_len, unsigned *labels_count, bool *is_root)
+{
+  if (labels_count) {
+    *labels_count = record->label_count;
+  }
+  if (is_root) {
+    *is_root = record->name_status == WS_DNS_ROOT;
+  }
+
+  switch (record->name_status) {
+    case WS_DNS_LABELS:
+      /* The name may contain embedded NULs. Copy the complete byte range. */
+      *name = wmem_memdup(scope, record->name, record->name_length + 1);
+      *name_len = record->name_length;
+      return (int)record->name_consumed;
+    case WS_DNS_ROOT:
+      *name = "<Root>";
+      break;
+    case WS_DNS_UNKNOWN_EXTENDED_LABEL:
+      *name = "<Unknown extended label>";
+      break;
+    case WS_DNS_NAME_TOO_LONG:
+      *name = "<Name too long>";
+      break;
+    case WS_DNS_POINTER_LOOP:
+      *name = "<Name contains a pointer that loops>";
+      break;
+    default:
+      THROW(ReportedBoundsError);
+  }
+  *name_len = (int)strlen(*name);
+  return (int)record->name_consumed;
+}
+#else
 /* This function returns the number of bytes consumed and the expanded string
  * in *name.
  */
@@ -1726,31 +1794,84 @@ get_dns_name_root(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_le
 
   return len;
 }
+#endif
 
 int
 get_dns_name(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int max_len, int dns_data_offset,
     const char **name, int* name_len)
 {
+#ifdef HAVE_RUST_DISSECTORS
+  ws_rust_dns_record_t record;
+  if (offset < 0 || max_len < 0) {
+    THROW(ReportedBoundsError);
+  }
+  size_t end = max_len != 0 ? (size_t)offset + (size_t)max_len : SIZE_MAX;
+  parse_dns_record_rust(tvb, offset, dns_data_offset, end, WS_DNS_NAME, &record);
+  return present_dns_name(scope, &record, name, name_len, NULL, NULL);
+#else
   return get_dns_name_root(scope, tvb, offset, max_len, dns_data_offset, name, name_len, NULL, NULL);
+#endif
 }
 
-/* *is_root (if not NULL) is set if the name is the root; *name is then
- * "<Root>" for display, but the name itself has no labels and length 0. */
 static int
-get_dns_name_type_class(wmem_allocator_t* scope, tvbuff_t *tvb, int offset, int dns_data_offset,
-    const char **name, int *name_len, unsigned* labels_count, uint16_t *type, uint16_t *dns_class, bool *is_root)
+get_dns_rdata_name(wmem_allocator_t *scope, tvbuff_t *tvb, int offset, int dns_data_offset,
+    int end, const char **name, int *name_len)
 {
-  int start_offset = offset;
+#ifdef HAVE_RUST_DISSECTORS
+  ws_rust_dns_record_t record;
+  if (end <= offset) {
+    THROW(ReportedBoundsError);
+  }
+  parse_dns_record_rust(tvb, offset, dns_data_offset, end, WS_DNS_RDATA_NAME, &record);
+  return present_dns_name(scope, &record, name, name_len, NULL, NULL);
+#else
+  (void)end;
+  return get_dns_name(scope, tvb, offset, 0, dns_data_offset, name, name_len);
+#endif
+}
 
-  offset += get_dns_name_root(scope, tvb, offset, 0, dns_data_offset, name, name_len, labels_count, is_root);
+typedef struct {
+  const char *name;
+  int name_len;
+  unsigned labels_count;
+  bool is_root;
+  uint16_t type;
+  uint16_t dns_class;
+  uint32_t ttl;
+  uint16_t data_len;
+} dns_record_header;
 
-  *type = tvb_get_ntohs(tvb, offset);
-  offset += 2;
-
-  *dns_class = tvb_get_ntohs(tvb, offset);
-  offset += 2;
-
-  return offset - start_offset;
+/* Return the number of bytes consumed by the name. The root is represented by
+ * "<Root>" for display and has no labels. */
+static int
+get_dns_record_header(wmem_allocator_t *scope, tvbuff_t *tvb, int offset, int dns_data_offset,
+    bool has_rr_fields, dns_record_header *header)
+{
+#ifdef HAVE_RUST_DISSECTORS
+  ws_rust_dns_record_t record;
+  parse_dns_record_rust(tvb, offset, dns_data_offset, SIZE_MAX,
+      has_rr_fields ? WS_DNS_RESOURCE_RECORD : WS_DNS_QUESTION, &record);
+  header->type = record.type;
+  header->dns_class = record.dns_class;
+  header->ttl = record.ttl;
+  header->data_len = record.rdata_length;
+  return present_dns_name(scope, &record, &header->name, &header->name_len,
+      &header->labels_count, &header->is_root);
+#else
+  int name_consumed = get_dns_name_root(scope, tvb, offset, 0, dns_data_offset,
+      &header->name, &header->name_len, &header->labels_count, &header->is_root);
+  offset += name_consumed;
+  header->type = tvb_get_ntohs(tvb, offset);
+  header->dns_class = tvb_get_ntohs(tvb, offset + 2);
+  if (has_rr_fields) {
+    header->ttl = tvb_get_ntohl(tvb, offset + 4);
+    header->data_len = tvb_get_ntohs(tvb, offset + 8);
+  } else {
+    header->ttl = 0;
+    header->data_len = 0;
+  }
+  return name_consumed;
+#endif
 }
 
 /* Encode to the standard in RFC 1035, splitting the local_part and domain with a @ */
@@ -1857,25 +1978,23 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
   bool *is_multiple_responds)
 {
   int           used_bytes;
-  const char   *name;
+  dns_record_header header;
   char         *name_out;
-  int           name_len;
-  unsigned      labels_count;
   uint16_t      type;
   uint16_t      dns_class;
   int           qu;
   const char   *type_name;
   int           data_start;
   uint16_t      labels;
-  bool          is_root;
   proto_tree   *q_tree;
   proto_item   *tq;
   proto_item   *ti;
 
   data_start = offset;
 
-  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offset, dns_data_offset, &name, &name_len, &labels_count,
-    &type, &dns_class, &is_root);
+  used_bytes = get_dns_record_header(pinfo->pool, tvb, offset, dns_data_offset, false, &header) + 4;
+  type = header.type;
+  dns_class = header.dns_class;
 
   if (is_mdns) {
     /* Split the QU flag and the class */
@@ -1895,7 +2014,7 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
    * The name might contain octets that aren't printable characters,
    * format it for display.
    */
-  name_out = format_text(pinfo->pool, name, name_len);
+  name_out = format_text(pinfo->pool, header.name, header.name_len);
 
   col_append_fstr(pinfo->cinfo, COL_INFO, " %s %s", type_name, name_out);
   if (is_mdns) {
@@ -1911,10 +2030,10 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
     /* The number of used bytes for qname is the total used bytes minus 2 bytes for qtype and 2 bytes for qclass */
     proto_tree_add_string(q_tree, hf_dns_qry_name, tvb, offset, used_bytes - 4, name_out);
 
-    tq = proto_tree_add_uint(q_tree, hf_dns_qry_name_len, tvb, offset, used_bytes - 4, is_root ? 0 : name_len);
+    tq = proto_tree_add_uint(q_tree, hf_dns_qry_name_len, tvb, offset, used_bytes - 4, header.is_root ? 0 : header.name_len);
     proto_item_set_generated(tq);
 
-    labels = is_root ? 0 : labels_count;
+    labels = header.is_root ? 0 : header.labels_count;
     tq = proto_tree_add_uint(q_tree, hf_dns_count_labels, tvb, offset, used_bytes - 4, labels);
     proto_item_set_generated(tq);
 
@@ -1943,10 +2062,9 @@ dissect_dns_query(tvbuff_t *tvb, int offset, int dns_data_offset,
 
 static void
 add_rr_to_tree(proto_tree  *rr_tree, tvbuff_t *tvb, int offset,
-  const char *name, int namelen, int type,
+  const char *name, int namelen, int type, uint32_t ttl_value,
   packet_info *pinfo, bool is_mdns, bool is_dso_reconfirm)
 {
-  uint32_t    ttl_value;
   proto_item *ttl_item;
   char       **srv_rr_info;
   proto_item *ti;
@@ -2009,7 +2127,7 @@ add_rr_to_tree(proto_tree  *rr_tree, tvbuff_t *tvb, int offset,
     return;
   }
 
-  ttl_item = proto_tree_add_item_ret_uint(rr_tree, hf_dns_rr_ttl, tvb, offset, 4, ENC_BIG_ENDIAN, &ttl_value);
+  ttl_item = proto_tree_add_uint(rr_tree, hf_dns_rr_ttl, tvb, offset, 4, ttl_value);
   // storing ttl in the context-specific array and then increments its array's
   // index for storing ttl of the next record
   if (dns_qr_statistics_enabled && p_dns_qr_r_rx_ttls && p_dns_qr_r_rx_ttl_index) {
@@ -2612,6 +2730,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   proto_tree *dns_tree, packet_info *pinfo,
   bool is_mdns, bool is_dso_reconfirm, wmem_list_t *dns_type_list)
 {
+  dns_record_header header;
   const char   *name;
   char         *name_out;
   int           name_len;
@@ -2628,15 +2747,14 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   proto_item   *trr     = NULL;
   unsigned      used_bytes;
 
-  data_start = data_offset = offsetx;
-  cur_offset = offsetx;
-
-  used_bytes = get_dns_name_type_class(pinfo->pool, tvb, offsetx, dns_data_offset, &name, &name_len, NULL,
-                                &dns_type, &dns_class, NULL);
-
-  /* The offset if the total used bytes minus 2 bytes for qtype and 2 bytes for qclass */
-  data_offset += used_bytes;
-  cur_offset += used_bytes;
+  data_start = offsetx;
+  used_bytes = get_dns_record_header(pinfo->pool, tvb, offsetx, dns_data_offset,
+      !is_dso_reconfirm, &header) + 4;
+  name = header.name;
+  name_len = header.name_len;
+  dns_type = header.type;
+  dns_class = header.dns_class;
+  data_offset = offsetx + used_bytes;
   if (is_mdns) {
     /* Split the FLUSH flag and the class */
     flush = dns_class & DNS_C_FLUSH;
@@ -2648,24 +2766,21 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
   class_name = val_to_str_const(dns_class, dns_classes, "Unknown");
 
   if (is_dso_reconfirm) {
-    unsigned remaining = tvb_reported_length_remaining(tvb, cur_offset);
+    unsigned remaining = tvb_reported_length_remaining(tvb, data_offset);
     if (remaining > UINT16_MAX) {
       // Defensive check: should not be reachable as dissect_dso_data caps length.
       ws_warning("uncapped tvb when parsing Reconfirm DSO TLV");
       proto_tree_add_expert(dns_tree, pinfo, &ei_dns_extraneous_data, tvb,
-                            cur_offset + UINT16_MAX, remaining - UINT16_MAX);
+                            data_offset + UINT16_MAX, remaining - UINT16_MAX);
       remaining = UINT16_MAX;
     }
     data_len = (uint16_t)remaining;
   } else {
-    data_offset += 4;
-    cur_offset += 4;
-
-    data_len = tvb_get_ntohs(tvb, data_offset);
-
-    data_offset += 2;
-    cur_offset  += 2;
+    data_len = header.data_len;
+    data_offset += 6;
   }
+  cur_offset = data_offset;
+  int data_end = data_offset + data_len;
 
   col_append_fstr(pinfo->cinfo, COL_INFO, " %s", type_name);
   if (is_mdns && flush) {
@@ -2685,7 +2800,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
                               ett_dns_rr, &trr, "%s: type %s, class %s",
                               name_out, type_name, class_name);
     add_rr_to_tree(rr_tree, tvb, offsetx, name_out, used_bytes - 4,
-                             dns_type, pinfo, is_mdns, is_dso_reconfirm);
+                             dns_type, header.ttl, pinfo, is_mdns, is_dso_reconfirm);
   } else  {
     rr_tree = proto_tree_add_subtree_format(dns_tree, tvb, offsetx,
                               (data_offset - data_start) + data_len,
@@ -2737,7 +2852,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
           int domain_name_len;
           uint32_t ch_addr;
 
-          used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &domain_name, &domain_name_len);
+          used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &domain_name, &domain_name_len);
           name_out = format_text(pinfo->pool, domain_name, domain_name_len);
           col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
           proto_item_append_text(trr, ", domain/addr %s", name_out);
@@ -2767,7 +2882,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char *ns_name;
       int ns_name_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &ns_name, &ns_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &ns_name, &ns_name_len);
       name_out = format_text(pinfo->pool, ns_name, ns_name_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
       proto_item_append_text(trr, ", ns %s", name_out);
@@ -2783,7 +2898,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &hostname_str, &hostname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &hostname_str, &hostname_len);
       name_out = format_text(pinfo->pool, hostname_str, hostname_len);
       proto_tree_add_string(rr_tree, hf_dns_md, tvb, cur_offset, used_bytes, name_out);
     }
@@ -2796,7 +2911,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &hostname_str, &hostname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &hostname_str, &hostname_len);
       name_out = format_text(pinfo->pool, hostname_str, hostname_len);
       proto_tree_add_string(rr_tree, hf_dns_mf, tvb, cur_offset, used_bytes, name_out);
     }
@@ -2807,7 +2922,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char *cname;
       int cname_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &cname, &cname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &cname, &cname_len);
       name_out = format_text(pinfo->pool, cname, cname_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
       proto_item_append_text(trr, ", cname %s", name_out);
@@ -2825,14 +2940,14 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       char         *name_out_formatted;
       proto_item   *ti_soa;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &mname, &mname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &mname, &mname_len);
       name_out = format_text(pinfo->pool, mname, mname_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
       proto_item_append_text(trr, ", mname %s", name_out);
       proto_tree_add_string(rr_tree, hf_dns_soa_mname, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &rname, &rname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &rname, &rname_len);
       name_out = format_text(pinfo->pool, rname, rname_len);
       proto_tree_add_string(rr_tree, hf_dns_soa_rname, tvb, cur_offset, used_bytes, name_out);
       name_out_formatted = make_local_part_domain(pinfo->pool, name_out);
@@ -2867,7 +2982,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &hostname_str, &hostname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &hostname_str, &hostname_len);
       name_out = format_text(pinfo->pool, hostname_str, hostname_len);
       proto_tree_add_string(rr_tree, hf_dns_mb, tvb, cur_offset, used_bytes, name_out);
     }
@@ -2880,7 +2995,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &hostname_str, &hostname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &hostname_str, &hostname_len);
       name_out = format_text(pinfo->pool, hostname_str, hostname_len);
       proto_tree_add_string(rr_tree, hf_dns_mg, tvb, cur_offset, used_bytes, name_out);
     }
@@ -2893,7 +3008,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &hostname_str, &hostname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &hostname_str, &hostname_len);
       name_out = format_text(pinfo->pool, hostname_str, hostname_len);
       proto_tree_add_string(rr_tree, hf_dns_mr, tvb, cur_offset, used_bytes, name_out);
     }
@@ -2975,7 +3090,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char   *pname;
       int           pname_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &pname, &pname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &pname, &pname_len);
       name_out = format_text(pinfo->pool, pname, pname_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
       proto_item_append_text(trr, ", %s", name_out);
@@ -3057,12 +3172,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &rmailbx_str, &rmailbx_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &rmailbx_str, &rmailbx_len);
       name_out = format_text(pinfo->pool, rmailbx_str, rmailbx_len);
       proto_tree_add_string(rr_tree, hf_dns_minfo_r_mailbox, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &emailbx_str, &emailbx_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &emailbx_str, &emailbx_len);
       name_out = format_text(pinfo->pool, emailbx_str, emailbx_len);
       proto_tree_add_string(rr_tree, hf_dns_minfo_e_mailbox, tvb, cur_offset, used_bytes, name_out);
     }
@@ -3076,7 +3191,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       preference = tvb_get_ntohs(tvb, cur_offset);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset + 2, 0, dns_data_offset, &mx_name, &mx_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset + 2, dns_data_offset, data_end, &mx_name, &mx_name_len);
       name_out = format_text(pinfo->pool, mx_name, mx_name_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %u %s", preference, name_out);
       proto_item_append_text(trr, ", preference %u, mx %s",
@@ -3122,12 +3237,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &mbox_dname, &mbox_dname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &mbox_dname, &mbox_dname_len);
       name_out = format_text(pinfo->pool, mbox_dname, mbox_dname_len);
       proto_tree_add_string(rr_tree, hf_dns_rp_mailbox, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &txt_dname, &txt_dname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &txt_dname, &txt_dname_len);
       name_out = format_text(pinfo->pool, txt_dname, txt_dname_len);
       proto_tree_add_string(rr_tree, hf_dns_rp_txt_rr, tvb, cur_offset, used_bytes, name_out);
     }
@@ -3140,7 +3255,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset + 2, 0, dns_data_offset, &host_name, &host_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset + 2, dns_data_offset, data_end, &host_name, &host_name_len);
       name_out = format_text(pinfo->pool, host_name, host_name_len);
 
       proto_tree_add_item(rr_tree, hf_dns_afsdb_subtype, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
@@ -3195,7 +3310,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset + 2, 0, dns_data_offset, &host_name, &host_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset + 2, dns_data_offset, data_end, &host_name, &host_name_len);
       name_out = format_text(pinfo->pool, host_name, host_name_len);
 
       proto_tree_add_item(rr_tree, hf_dns_rt_preference, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
@@ -3219,7 +3334,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &nsap_ptr_owner, &nsap_ptr_owner_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &nsap_ptr_owner, &nsap_ptr_owner_len);
       name_out = format_text(pinfo->pool, nsap_ptr_owner, nsap_ptr_owner_len);
       proto_tree_add_string(rr_tree, hf_dns_nsap_ptr_owner, tvb, cur_offset, used_bytes, name_out);
     }
@@ -3281,12 +3396,12 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_px_preference, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
       cur_offset += 2;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &px_map822_dnsname, &px_map822_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &px_map822_dnsname, &px_map822_len);
       name_out = format_text(pinfo->pool, px_map822_dnsname, px_map822_len);
       proto_tree_add_string(rr_tree, hf_dns_px_map822, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &px_mapx400_dnsname, &px_mapx400_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &px_mapx400_dnsname, &px_mapx400_len);
       name_out = format_text(pinfo->pool, px_mapx400_dnsname, px_mapx400_len);
       proto_tree_add_string(rr_tree, hf_dns_px_mapx400, tvb, cur_offset, used_bytes, name_out);
       /*cur_offset += used_bytes;*/
@@ -3381,7 +3496,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char   *next_domain_name;
       int           next_domain_name_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset,
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end,
                                 &next_domain_name, &next_domain_name_len);
       name_out = format_text(pinfo->pool, next_domain_name, next_domain_name_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
@@ -3410,7 +3525,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item_ret_uint16(rr_tree, hf_dns_srv_port, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &port);
       cur_offset += 2;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &target, &target_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &target, &target_len);
       name_out = format_text(pinfo->pool, target, target_len);
 
       proto_tree_add_string(rr_tree, hf_dns_srv_target, tvb, cur_offset, used_bytes, name_out);
@@ -3462,7 +3577,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       offset += regex_len;
 
       /* Replacement */
-      used_bytes = get_dns_name(pinfo->pool, tvb, offset, 0, dns_data_offset, &replacement, &replacement_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, offset, dns_data_offset, data_end, &replacement, &replacement_len);
       name_out = format_text(pinfo->pool, replacement, replacement_len);
       ti_len = proto_tree_add_uint(rr_tree, hf_dns_naptr_replacement_length, tvb, offset, 0, replacement_len);
       proto_item_set_generated(ti_len);
@@ -3481,7 +3596,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char   *kx_name;
       int           kx_name_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset + 2, 0, dns_data_offset, &kx_name, &kx_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset + 2, dns_data_offset, data_end, &kx_name, &kx_name_len);
       name_out = format_text(pinfo->pool, kx_name, kx_name_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %u %s", tvb_get_ntohs(tvb, cur_offset), name_out);
       proto_item_append_text(trr, ", preference %u, kx %s",
@@ -3545,7 +3660,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       }
 
       if (pre_len > 0) {
-        used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset,
+        used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end,
                                   &pname, &pname_len);
       } else {
         pname = "";
@@ -3580,7 +3695,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char   *dname;
       int           dname_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset,
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end,
                                &dname, &dname_len);
       name_out = format_text(pinfo->pool, dname, dname_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
@@ -3827,7 +3942,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
             const char   *dname;
             int           dname_len;
 
-            used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset,
+            used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, MIN(data_end, opt_end),
                                     &dname, &dname_len);
             name_out = format_text(pinfo->pool, dname, dname_len);
             proto_tree_add_string(rropt_tree, hf_dns_opt_agent_domain, tvb, cur_offset, used_bytes, name_out);
@@ -4007,7 +4122,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
         case 3:
         {
-          used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &gw, &gw_name_len);
+          used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &gw, &gw_name_len);
           name_out = format_text(pinfo->pool, gw, gw_name_len);
           proto_tree_add_string(rr_tree, hf_dns_ipseckey_gateway_dns, tvb, cur_offset, used_bytes, name_out);
 
@@ -4064,7 +4179,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       cur_offset += 2;
       rr_len     -= 2;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &signer_name, &signer_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &signer_name, &signer_name_len);
       name_out = format_text(pinfo->pool, signer_name, signer_name_len);
       proto_tree_add_string(rr_tree, hf_dns_rrsig_signers_name, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
@@ -4082,7 +4197,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       const char   *next_domain_name;
       int           next_domain_name_len;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset,
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end,
                                           &next_domain_name, &next_domain_name_len);
       name_out = format_text(pinfo->pool, next_domain_name, next_domain_name_len);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
@@ -4285,7 +4400,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       rr_len     -= pk_len;
 
       while (rr_len > 1) {
-        used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &rend_server_dns_name, &rendezvous_len);
+        used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &rend_server_dns_name, &rendezvous_len);
         name_out = format_text(pinfo->pool, rend_server_dns_name, rendezvous_len);
         proto_tree_add_string(rr_tree, hf_dns_hip_rendezvous_server, tvb, cur_offset, used_bytes, name_out);
         cur_offset += used_bytes;
@@ -4342,7 +4457,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item_ret_uint(rr_tree, hf_dns_svcb_priority, tvb, cur_offset, 2, ENC_BIG_ENDIAN, &priority);
       cur_offset += 2;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &target, &target_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &target, &target_len);
       name_out = format_text(pinfo->pool, target, target_len);
 
       proto_tree_add_string(rr_tree, hf_dns_svcb_target, tvb, cur_offset, used_bytes, name_out);
@@ -4364,7 +4479,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_dsync_scheme, tvb, cur_offset + 2, 1, ENC_BIG_ENDIAN);
       proto_tree_add_item(rr_tree, hf_dns_dsync_target_port, tvb, cur_offset + 3, 2, ENC_BIG_ENDIAN);
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset + 5, 0, dns_data_offset, &dsync_name, &dsync_name_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset + 5, dns_data_offset, data_end, &dsync_name, &dsync_name_len);
       name_out = format_text(pinfo->pool, dsync_name, dsync_name_len);
       proto_tree_add_string(rr_tree, hf_dns_dsync_target_name, tvb, cur_offset + 5, used_bytes, name_out);
 
@@ -4427,7 +4542,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_ilnp_locatorfqdn_preference, tvb, cur_offset, 2, ENC_BIG_ENDIAN);
       cur_offset += 2;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &lp_str, &lp_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &lp_str, &lp_len);
       name_out = format_text(pinfo->pool, lp_str, lp_len);
       proto_tree_add_string(rr_tree, hf_dns_ilnp_locatorfqdn, tvb, cur_offset, used_bytes, name_out);
       /*cur_offset += used_bytes;*/
@@ -4457,7 +4572,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree *key_tree;
       proto_item *key_item;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &tkey_algname, &tkey_algname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &tkey_algname, &tkey_algname_len);
       name_out = format_text(pinfo->pool, tkey_algname, tkey_algname_len);
       proto_tree_add_string(rr_tree, hf_dns_tkey_algo_name, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
@@ -4537,7 +4652,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       int           tsig_algname_len;
       proto_item    *ti;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &tsig_algname, &tsig_algname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &tsig_algname, &tsig_algname_len);
       name_out = format_text(pinfo->pool, tsig_algname, tsig_algname_len);
       proto_tree_add_string(rr_tree, hf_dns_tsig_algorithm_name, tvb, cur_offset, used_bytes, name_out);
       cur_offset += used_bytes;
@@ -4692,7 +4807,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
 
         case 3:
         {
-          used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &relay_name, &relay_name_len);
+          used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &relay_name, &relay_name_len);
           name_out = format_text(pinfo->pool, relay_name, relay_name_len);
           proto_tree_add_string(rr_tree, hf_dns_amtrelay_relay_dns, tvb, cur_offset, used_bytes, name_out);
         }
@@ -4767,7 +4882,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
       proto_tree_add_item(rr_tree, hf_dns_winsr_cache_timeout, tvb, cur_offset, 4, ENC_BIG_ENDIAN);
       cur_offset += 4;
 
-      used_bytes = get_dns_name(pinfo->pool, tvb, cur_offset, 0, dns_data_offset, &dname, &dname_len);
+      used_bytes = get_dns_rdata_name(pinfo->pool, tvb, cur_offset, dns_data_offset, data_end, &dname, &dname_len);
       name_out = format_text(pinfo->pool, dname, dname_len);
       proto_tree_add_string(rr_tree, hf_dns_winsr_name_result_domain, tvb, cur_offset, used_bytes, name_out);
       col_append_fstr(pinfo->cinfo, COL_INFO, " %s", name_out);
@@ -4825,9 +4940,7 @@ dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
     break;
   }
 
-  data_offset += data_len;
-
-  return data_offset - data_start;
+  return data_end - data_start;
 }
 
 static int
@@ -4983,25 +5096,29 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
   struct DnsTap     *dns_stats;
   dns_tap_ttls_t    *dns_tap_data;
   wmem_list_t       *rr_types;
-  uint16_t           qtype = 0;
-  uint16_t           qclass = 0;
   bool               retransmission = false;
-  const char        *name;
-  int                name_len;
-  unsigned           labels_count;
   nstime_t           delta = NSTIME_INIT_ZERO;
-  bool               qname_is_root = false;
   bool               is_multiple_responds = false;
   bool               is_dso_unidirectional;
   const char        *msg_type;
+#ifdef HAVE_RUST_DISSECTORS
+  ws_rust_dns_header_t header;
+#endif
 
   dns_data_offset = offset;
 
   col_clear(pinfo->cinfo, COL_INFO);
 
-  /* To do: check for errs, etc. */
+#ifdef HAVE_RUST_DISSECTORS
+  if (!ws_rust_dns_parse_header(tvb_get_ptr(tvb, offset, DNS_HDRLEN), DNS_HDRLEN, &header)) {
+    THROW(ReportedBoundsError);
+  }
+  id    = header.id;
+  flags = header.flags;
+#else
   id    = tvb_get_ntohs(tvb, offset + DNS_ID);
   flags = tvb_get_ntohs(tvb, offset + DNS_FLAGS);
+#endif
   opcode = (uint16_t) ((flags & F_OPCODE) >> OPCODE_SHIFT);
   rcode  = (uint16_t)  (flags & F_RCODE);
   is_dso_unidirectional = (opcode == DNS_OPCODE_DSO && id == 0);
@@ -5263,7 +5380,18 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     }
   }
 
+#ifdef HAVE_RUST_DISSECTORS
+  quest = header.questions;
+  ans = header.answers;
+  auth = header.authorities;
+  add = header.additionals;
+#else
   quest = tvb_get_ntohs(tvb, offset + DNS_QUEST);
+  ans = tvb_get_ntohs(tvb, offset + DNS_ANS);
+  auth = tvb_get_ntohs(tvb, offset + DNS_AUTH);
+  add = tvb_get_ntohs(tvb, offset + DNS_ADD);
+#endif
+
   if (isupdate) {
     proto_tree_add_uint(dns_tree, hf_dns_count_zones, tvb,
         offset + DNS_QUEST, 2, quest);
@@ -5271,7 +5399,6 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree_add_uint(dns_tree, hf_dns_count_questions, tvb,
         offset + DNS_QUEST, 2, quest);
   }
-  ans = tvb_get_ntohs(tvb, offset + DNS_ANS);
   if (isupdate) {
     proto_tree_add_uint(dns_tree, hf_dns_count_prerequisites, tvb,
         offset + DNS_ANS, 2, ans);
@@ -5279,7 +5406,6 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree_add_uint(dns_tree, hf_dns_count_answers, tvb,
         offset + DNS_ANS, 2, ans);
   }
-  auth = tvb_get_ntohs(tvb, offset + DNS_AUTH);
   if (isupdate) {
     proto_tree_add_uint(dns_tree, hf_dns_count_updates, tvb,
         offset + DNS_AUTH, 2, auth);
@@ -5287,7 +5413,6 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree_add_uint(dns_tree, hf_dns_count_auth_rr, tvb,
         offset + DNS_AUTH, 2, auth);
   }
-  add = tvb_get_ntohs(tvb, offset + DNS_ADD);
   proto_tree_add_uint(dns_tree, hf_dns_count_add_rr, tvb,
       offset + DNS_ADD, 2, add);
 
@@ -5426,23 +5551,22 @@ dissect_dns_common(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     dns_stats->packet_opcode = opcode;
     dns_stats->packet_qr = flags >> 15;
     dns_stats->flags = flags;
-    if (quest > 0) {
-      get_dns_name_type_class(pinfo->pool, tvb, offset + DNS_HDRLEN, dns_data_offset, &name, &name_len, &labels_count, &qtype, &qclass, &qname_is_root);
-      dns_stats->packet_qtype = qtype;
-      dns_stats->packet_qclass = qclass;
-    }
     dns_stats->payload_size = tvb_captured_length(tvb);
     dns_stats->nquestions = quest;
     dns_stats->nanswers = ans;
     dns_stats->nauthorities = auth;
     dns_stats->nadditionals = add;
     if (quest > 0) {
+      dns_record_header question;
+      get_dns_record_header(pinfo->pool, tvb, offset + DNS_HDRLEN, dns_data_offset, false, &question);
+      dns_stats->packet_qtype = question.type;
+      dns_stats->packet_qclass = question.dns_class;
       /* The root name has no labels; name is only the "<Root>" placeholder */
-      dns_stats->qname_len = qname_is_root ? 0 : name_len;
-      dns_stats->qname_labels = qname_is_root ? 0 : labels_count;
-      dns_stats->qname = format_text(pinfo->pool, name, name_len);
+      dns_stats->qname_len = question.is_root ? 0 : question.name_len;
+      dns_stats->qname_labels = question.is_root ? 0 : question.labels_count;
+      dns_stats->qname = format_text(pinfo->pool, question.name, question.name_len);
       // split into host and domain
-      qname_host_and_domain(dns_stats->qname, name_len, dns_stats->qhost, dns_stats->qdomain);
+      qname_host_and_domain(dns_stats->qname, question.name_len, dns_stats->qhost, dns_stats->qdomain);
       // queries could also be retransmitted
       if (retransmission) {
         dns_stats->retransmission = true;

@@ -1,0 +1,23 @@
+[package]
+name = "ws-protocols"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+overflow-checks = true
+# Only the private C entry points need to survive the static link.
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

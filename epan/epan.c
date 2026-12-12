@@ -983,6 +983,10 @@ epan_gather_compile_info(feature_list l)
 	gather_zlib_ng_compile_info(l);
 	gather_pcre2_compile_info(l);
 
+#ifdef HAVE_RUST_DISSECTORS
+	with_feature(l, "Rust dissectors");
+#endif
+
 	/* Lua */
 #ifdef HAVE_LUA
 	with_feature(l, "%s", ABOUT_LUA_RELEASE);
